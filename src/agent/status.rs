@@ -15,8 +15,8 @@ use gpui::{
 use ocu_core::{Permission, Service, SessionInfo};
 
 use super::ui::{
-    icon, palette, Badge, Button, Checkbox, Divider, Heading, LineEdit, LineEditKey, TextInput,
-    TextPress,
+    icon, palette, Badge, Button, Checkbox, Chip, Divider, Heading, LineEdit, LineEditKey, Modal,
+    TextInput, TextInputColors, TextPress,
 };
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -34,13 +34,14 @@ enum Field {
     CloudflareModel,
     MinConfidence,
     HttpPort,
+    ListenOn,
     DeviceName,
     DeviceUrl,
 }
 
 impl Field {
     /// Every field, in tab order.
-    const ALL: [Field; 9] = [
+    const ALL: [Field; 10] = [
         Field::TypesafeKey,
         Field::TypesafeModel,
         Field::CloudflareAccount,
@@ -48,6 +49,7 @@ impl Field {
         Field::CloudflareModel,
         Field::MinConfidence,
         Field::HttpPort,
+        Field::ListenOn,
         Field::DeviceName,
         Field::DeviceUrl,
     ];
@@ -75,6 +77,7 @@ impl Field {
             Field::CloudflareModel => "cf-model",
             Field::MinConfidence => "min-confidence",
             Field::HttpPort => "http-port",
+            Field::ListenOn => "listen-on",
             Field::DeviceName => "device-name",
             Field::DeviceUrl => "device-url",
         }
@@ -90,7 +93,7 @@ pub struct Status {
     fields: Vec<(Field, LineEdit)>,
     saved: bool,
     error: Option<String>,
-    clients: [ClientState; 4],
+    clients: [ClientState; Client::ALL.len()],
     busy: Option<Client>,
     client_message: Option<String>,
     updates: Updates,
@@ -112,17 +115,58 @@ struct Remote {
     confirm_remove: Option<String>,
     url_placeholder: String,
     error: Option<String>,
+    /// A failure of the Generate Skill form, shown with it.
+    skill_error: Option<String>,
+    /// "Every network adapter to every host" is unticked, but nothing is
+    /// chosen yet, so the settings still say every adapter.
+    limiting: bool,
     /// The server's state as last drawn, to redraw when it changes.
     server_seen: (Option<String>, Option<String>),
 }
 
 enum Panel {
     Form,
+    /// The key Generate Skill or Regenerate Key just made, in a modal.
     Issued {
         device: String,
+        /// This computer's hosts-file entry, which holds the key.
+        entry: String,
+        /// The generic skill, the same for every computer.
         skill: String,
+        /// Both inside a message asking the device's agent to set them up.
+        prompt: String,
+        tab: IssuedTab,
         note: Option<String>,
+        /// The block whose text is being selected, and its selection.
+        selecting: Option<(Block, LineEdit)>,
     },
+}
+
+/// The modal's blocks of text, which can be selected and copied.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Block {
+    Prompt,
+    Entry,
+    Skill,
+}
+
+impl Block {
+    fn id(self) -> &'static str {
+        match self {
+            Block::Prompt => "issued-prompt",
+            Block::Entry => "issued-entry",
+            Block::Skill => "issued-skill",
+        }
+    }
+}
+
+/// How the issued key goes to the device.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IssuedTab {
+    /// A prompt for the device's agent, which sets itself up.
+    Prompt,
+    /// The hosts-file entry and the skill, to put in place by hand.
+    Skill,
 }
 
 /// The Updates section's state.
@@ -249,10 +293,12 @@ fn status(label: &str, good: bool) -> gpui::Div {
         )
 }
 
-fn client_states() -> [ClientState; 4] {
-    Client::ALL.map(|c| ClientState {
-        found: clients::find(c).is_some(),
-        registration: clients::registration(c),
+fn client_states() -> [ClientState; Client::ALL.len()] {
+    Client::ALL.map(|c| {
+        ClientState {
+            found: clients::find(c).is_some(),
+            registration: clients::registration(c),
+        }
     })
 }
 
@@ -273,7 +319,7 @@ impl Status {
                     Field::CloudflareModel => r.cloudflare_model.clone(),
                     Field::MinConfidence => format!("{}", r.min_confidence),
                     Field::HttpPort => config.http.port.to_string(),
-                    Field::DeviceName | Field::DeviceUrl => String::new(),
+                    Field::ListenOn | Field::DeviceName | Field::DeviceUrl => String::new(),
                 };
                 let mut edit = LineEdit::default();
                 edit.set_text(text);
@@ -348,7 +394,7 @@ impl Status {
     }
 
     fn set_http(&mut self, on: bool) {
-        match remote::set_server(Some(on), None) {
+        match remote::set_server(Some(on), None, None) {
             Ok(config) => {
                 self.config.http = config.http;
                 self.remote.error = None;
@@ -359,7 +405,7 @@ impl Status {
 
     fn apply_port(&mut self) {
         match self.text(Field::HttpPort).parse::<u16>() {
-            Ok(port) => match remote::set_server(None, Some(port)) {
+            Ok(port) => match remote::set_server(None, Some(port), None) {
                 Ok(config) => {
                     self.config.http = config.http;
                     self.remote.error = None;
@@ -371,9 +417,148 @@ impl Status {
         }
     }
 
+    fn set_listen_on(&mut self, listen_on: Vec<String>) {
+        match remote::set_server(None, None, Some(&listen_on)) {
+            Ok(config) => {
+                self.config.http = config.http;
+                self.remote.error = None;
+            }
+            Err(e) => self.remote.error = Some(format!("{e:#}")),
+        }
+    }
+
+    /// Ticks or unticks one adapter, address or range. The last one stays
+    /// ticked: none would mean every adapter again, which has its own box.
+    fn toggle_listen_entry(&mut self, entry: &str, on: bool) {
+        let mut list = self.config.http.listen_on.clone();
+        if on {
+            list.push(entry.to_string());
+        } else {
+            list.retain(|e| e != entry);
+            if list.is_empty() {
+                self.remote.error = Some(
+                    "Tick something else first, or tick Every network adapter to every host."
+                        .into(),
+                );
+                return;
+            }
+        }
+        self.set_listen_on(list);
+    }
+
+    /// Adds the address or range typed in the box.
+    fn add_listen_entry(&mut self) {
+        let entry = self.text(Field::ListenOn);
+        if entry.is_empty() {
+            return;
+        }
+        if let Err(e) = remote::interfaces::Filter::parse(&entry) {
+            self.remote.error = Some(format!("{e:#}"));
+            return;
+        }
+        let mut list = self.config.http.listen_on.clone();
+        list.push(entry);
+        self.set_listen_on(list);
+        if self.remote.error.is_none() {
+            self.field(Field::ListenOn).set_text(String::new());
+            self.field(Field::ListenOn).active = false;
+        }
+    }
+
+    /// "Every network adapter to every host", or the adapters, addresses and
+    /// ranges to listen on instead.
+    fn listen_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette();
+        let listen_on = &self.config.http.listen_on;
+        let every = listen_on.is_empty() && !self.remote.limiting;
+        let mut out = div().flex().flex_col().gap_2().child(
+            Checkbox::new("listen-every", "Every network adapter to every host", every).on_change(
+                cx.listener(|s, on: &bool, _, cx| {
+                    if *on {
+                        s.set_listen_on(Vec::new());
+                    }
+                    s.remote.limiting = !*on;
+                    cx.notify();
+                }),
+            ),
+        );
+        if every {
+            return out;
+        }
+        // The choices: Tailscale (even while it is not connected), each adapter,
+        // then anything chosen that is neither (addresses, ranges, adapters
+        // that are gone for now).
+        let adapters = remote::interfaces::adapters();
+        let addrs = |ips: &[std::net::IpAddr]| remote::interfaces::summary(ips, 2);
+        let mut choices: Vec<(String, String)> = Vec::new();
+        let tailscale: Vec<std::net::IpAddr> = adapters
+            .iter()
+            .flat_map(|a| a.addrs.iter().copied())
+            .filter(remote::interfaces::is_tailscale)
+            .collect();
+        let label = if tailscale.is_empty() {
+            "Tailscale (not connected now)".to_string()
+        } else {
+            format!("Tailscale: {}", addrs(&tailscale))
+        };
+        choices.push((remote::interfaces::TAILSCALE.to_string(), label));
+        for a in &adapters {
+            choices.push((a.name.clone(), format!("{}: {}", a.name, addrs(&a.addrs))));
+        }
+        for e in listen_on {
+            if !choices.iter().any(|(c, _)| c == e) {
+                choices.push((e.clone(), e.clone()));
+            }
+        }
+        let mut list = div().flex().flex_col().gap_1p5().pl_6();
+        for (i, (entry, label)) in choices.into_iter().enumerate() {
+            let on = listen_on.contains(&entry);
+            list = list.child(
+                Checkbox::new(
+                    ElementId::Name(SharedString::from(format!("listen-{i}"))),
+                    label,
+                    on,
+                )
+                .on_change(cx.listener(move |s, on: &bool, _, cx| {
+                    s.toggle_listen_entry(&entry, *on);
+                    cx.notify();
+                })),
+            );
+        }
+        list = list.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(div().flex_1().min_w_0().child(self.input(
+                    Field::ListenOn,
+                    "Address or range, like 192.168.1.0/24",
+                    cx,
+                )))
+                .child(
+                    Button::new("listen-add", "Add")
+                        .flex_none()
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            s.add_listen_entry();
+                            cx.notify();
+                        })),
+                ),
+        );
+        out = out
+            .child(
+                div()
+                    .pl_6()
+                    .text_color(rgb(p.text_dim))
+                    .child("Only on these, following their addresses as they change:"),
+            )
+            .child(list);
+        out
+    }
+
     fn open_form(&mut self) {
         self.remote.panel = Some(Panel::Form);
         self.remote.error = None;
+        self.remote.skill_error = None;
         // A Tailscale lookup is a subprocess; once per form is plenty.
         self.remote.url_placeholder = remote::devices::suggested_url(self.config.http.port);
         self.activate(Field::DeviceName);
@@ -389,7 +574,7 @@ impl Status {
             .unwrap_or_else(|| self.remote.url_placeholder.clone());
         match remote::generate(&name, &url) {
             Ok(issued) => self.show_issued(issued),
-            Err(e) => self.remote.error = Some(format!("{e:#}")),
+            Err(e) => self.remote.skill_error = Some(format!("{e:#}")),
         }
     }
 
@@ -403,10 +588,15 @@ impl Status {
     fn show_issued(&mut self, issued: remote::Issued) {
         self.remote.panel = Some(Panel::Issued {
             device: issued.device.name.clone(),
+            prompt: issued.prompt,
+            entry: issued.host_entry,
             skill: issued.skill,
+            tab: IssuedTab::Prompt,
             note: None,
+            selecting: None,
         });
         self.remote.error = None;
+        self.remote.skill_error = None;
         self.remote.devices = Devices::load().devices;
         for (_, e) in &mut self.fields {
             e.active = false;
@@ -423,6 +613,58 @@ impl Status {
             Ok(_) => self.remote.devices = Devices::load().devices,
             Err(e) => self.remote.error = Some(format!("{e:#}")),
         }
+    }
+
+    /// The key just issued, in a modal: as a prompt that has the device's
+    /// agent set itself up, or as the hosts-file entry and the skill.
+    fn issued_modal(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let p = palette();
+        let dim = |t: String| div().text_color(rgb(p.text_dim)).text_size(px(11.5)).child(t);
+        let Some(Panel::Issued { device, entry, skill, prompt, tab, note, selecting }) = &self.remote.panel else {
+            return None;
+        };
+        let tab = *tab;
+        let note_msg = |s: &mut Self, msg: String| {
+            if let Some(Panel::Issued { note, .. }) = &mut s.remote.panel {
+                *note = Some(msg);
+            }
+        };
+        let set_tab = |to: IssuedTab| {
+            cx.listener(move |s: &mut Self, _: &gpui::ClickEvent, _, cx| {
+                if let Some(Panel::Issued { tab, note, selecting, .. }) = &mut s.remote.panel {
+                    *tab = to;
+                    *note = None;
+                    *selecting = None;
+                }
+                cx.notify();
+            })
+        };
+        let copy_button = |id: &'static str, label: &'static str, text: String, msg: &'static str| {
+            Button::new(id, label).on_click(cx.listener(move |s, _, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                note_msg(s, msg.into());
+                cx.notify();
+            }))
+        };
+        // A block of text to read, select and copy, that scrolls on its
+        // own: the wheel stops here, as gpui otherwise scrolls every scroll
+        // area under the pointer at once. Its own scroll id per block keeps
+        // each one's place.
+        let mono = |block: Block, text: String| {
+            let input = match selecting {
+                Some((b, edit)) if *b == block => TextInput::edit(block.id(), edit),
+                _ => TextInput::new(block.id(), text.clone()).multiline(),
+            };
+            let pressed = text.clone();
+            div()
+                .id(ElementId::Name(SharedString::from(format!("{}-scroll", block.id()))))
+                .overflow_y_scroll()
+                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                .rounded(px(6.0))
+                .bg(rgb(p.deep_bg))
+                .child(
+                    input
+                        .caret_on(false)
     }
 
     fn remote_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
