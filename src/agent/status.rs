@@ -665,6 +665,171 @@ impl Status {
                 .child(
                     input
                         .caret_on(false)
+                        .colors(TextInputColors {
+                            bg: p.deep_bg,
+                            border: None,
+                            focus_border: p.deep_bg,
+                            ..Default::default()
+                        })
+                        .w_full()
+                        .p_2()
+                        .rounded(px(6.0))
+                        .font_family("Menlo")
+                        .text_size(px(11.0))
+                        .on_focus(cx.listener(move |s, press: &TextPress, _, cx| {
+                            // The settings' fields give up the keyboard, so
+                            // ⌘C copies from here.
+                            for (_, e) in &mut s.fields {
+                                e.active = false;
+                            }
+                            if let Some(Panel::Issued { selecting, .. }) = &mut s.remote.panel {
+                                if !matches!(selecting, Some((b, _)) if *b == block) {
+                                    let mut edit = LineEdit::multiline();
+                                    edit.text = pressed.clone();
+                                    *selecting = Some((block, edit));
+                                }
+                                if let Some((_, edit)) = selecting {
+                                    edit.press(press);
+                                }
+                            }
+                            cx.notify();
+                        }))
+                        .on_select_to(cx.listener(move |s, at: &usize, _, cx| {
+                            if let Some(Panel::Issued { selecting: Some((b, edit)), .. }) = &mut s.remote.panel {
+                                if *b == block {
+                                    edit.extend_to(*at);
+                                    cx.notify();
+                                }
+                            }
+                        })),
+                )
+        };
+        let tabs = div()
+            .flex()
+            .gap_1()
+            .pb_1()
+            .child(Chip::new("tab-prompt", "Prompt for an agent").selected(tab == IssuedTab::Prompt).on_click(set_tab(IssuedTab::Prompt)))
+            .child(Chip::new("tab-skill", "Skill file").selected(tab == IssuedTab::Skill).on_click(set_tab(IssuedTab::Skill)));
+        let done = Button::new("done-skill", "Done")
+            .ghost()
+            .on_click(cx.listener(|s, _, _, cx| {
+                s.remote.panel = None;
+                cx.notify();
+            }));
+        let modal = Modal::new(format!("Key for {device}")).width(600.0).fill().child(tabs);
+        let modal = match tab {
+            IssuedTab::Prompt => modal
+                .child(dim(format!(
+                    "Paste this into an agent on {device}, such as Claude Code or Codex. It has the skill and this computer's entry for {}, holding the key, and asks the agent to set both up. The key isn't shown anywhere else.",
+                    skill::HOSTS_FILE
+                )))
+                .child(mono(Block::Prompt, prompt.clone()).flex_1().min_h(px(120.0)))
+                .action(done)
+                .action(
+                    copy_button("copy-prompt", "Copy Prompt", prompt.clone(), "Copied. It holds the key, so clear the clipboard once it's pasted.")
+                        .primary(),
+                ),
+            IssuedTab::Skill => {
+                let save = skill.clone();
+                modal
+                    .child(div().font_weight(gpui::FontWeight::MEDIUM).child(format!("1. The entry for {}", skill::HOSTS_FILE)))
+                    .child(dim(format!(
+                        "On {device}, add this under the file's `hosts:` line (a new file starts with `hosts:`). It holds the key, which isn't shown anywhere else."
+                    )))
+                    .child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .gap_2()
+                            .child(mono(Block::Entry, entry.trim_end().to_string()).flex_1().min_w_0())
+                            .child(
+                                copy_button("copy-entry", "Copy Entry", entry.clone(), "Copied the entry. It holds the key, so clear the clipboard once it's pasted.")
+                                    .flex_none(),
+                            ),
+                    )
+                    .child(div().pt_2().font_weight(gpui::FontWeight::MEDIUM).child("2. The skill"))
+                    .child(dim(format!(
+                        "You only need this once on {device}: the same skill drives every computer in its hosts file. Put it at ~/.claude/skills/{}/SKILL.md, or wherever its agent keeps skills.",
+                        skill::GENERIC_SKILL_NAME
+                    )))
+                    .child(mono(Block::Skill, skill.clone()).flex_1().min_h(px(120.0)))
+                    .action(done)
+                    .action(Button::new("save-skill", "Save to Downloads").on_click(cx.listener(move |s, _, _, cx| {
+                        let msg = match remote::save_download(skill::GENERIC_SKILL_NAME, "SKILL.md", &save) {
+                            Ok(path) => {
+                                let _ = std::process::Command::new("/usr/bin/open").arg("-R").arg(&path).spawn();
+                                format!("Saved {}.", path.display())
+                            }
+                            Err(e) => format!("Couldn't save: {e:#}"),
+                        };
+                        note_msg(s, msg);
+                        cx.notify();
+                    })))
+                    .action(copy_button("copy-skill", "Copy Skill", skill.clone(), "Copied the skill.").primary())
+            }
+        };
+        Some(
+            modal
+                .when_some(note.clone(), |d, n| d.child(dim(n)))
+                .when(!self.config.http.enabled, |d| {
+                    d.child(
+                        div()
+                            .text_color(rgb(p.warning))
+                            .text_size(px(11.5))
+                            .child("The HTTP server is off; turn on Serve over HTTP before the device connects."),
+                    )
+                }),
+        )
+    }
+
+    /// Generate Skill, in Other devices: the form, and the key it issues.
+    fn skill_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette();
+        let dim = |t: String| div().text_color(rgb(p.text_dim)).child(t);
+        let section = div().flex().flex_col().gap_2();
+        match &self.remote.panel {
+            None | Some(Panel::Issued { .. }) => section.child(
+                div().flex().child(
+                    Button::new("generate-skill", "Generate Skill…")
+                        .primary()
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            s.open_form();
+                            cx.notify();
+                        })),
+                ),
+            ),
+            Some(Panel::Form) => section.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_3()
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(rgb(p.edge))
+                    .child(div().font_weight(gpui::FontWeight::MEDIUM).child("New device"))
+                    .child(Self::row("Device name", self.input(Field::DeviceName, "Work laptop", cx)))
+                    .child(Self::row("URL", self.input(Field::DeviceUrl, &self.remote.url_placeholder, cx)))
+                    .child(dim("The device that connects in, and the address it reaches this computer at.".into()).text_size(px(11.5)))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(Button::new("do-generate", "Generate Skill").primary().on_click(cx.listener(|s, _, _, cx| {
+                                s.generate_skill();
+                                cx.notify();
+                            })))
+                            .child(Button::new("cancel-generate", "Cancel").ghost().on_click(cx.listener(|s, _, _, cx| {
+                                s.remote.panel = None;
+                                s.remote.skill_error = None;
+                                cx.notify();
+                            }))),
+                    ),
+            ),
+        }
+        .when_some(self.remote.skill_error.clone(), |d, e| {
+            d.child(div().text_color(rgb(p.warning)).child(e))
+        })
     }
 
     fn remote_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -709,6 +874,7 @@ impl Status {
                     .child(div().text_color(rgb(p.text_dim)).child("Port"))
                     .child(div().w(px(80.0)).flex_none().child(self.input(Field::HttpPort, "8642", cx))),
             )
+            .child(self.listen_picker(cx))
             .child(status_line);
 
         // The devices.
@@ -772,119 +938,11 @@ impl Status {
             );
         }
 
-        // The form, or the skill it made.
-        section = match &self.remote.panel {
-            None => section.child(
-                div().flex().child(
-                    Button::new("generate-skill", "Generate Skill…")
-                        .primary()
-                        .on_click(cx.listener(|s, _, _, cx| {
-                            s.open_form();
-                            cx.notify();
-                        })),
-                ),
-            ),
-            Some(Panel::Form) => section.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .p_3()
-                    .rounded(px(8.0))
-                    .border_1()
-                    .border_color(rgb(p.edge))
-                    .child(div().font_weight(gpui::FontWeight::MEDIUM).child("New device"))
-                    .child(Self::row("Device name", self.input(Field::DeviceName, "Work laptop", cx)))
-                    .child(Self::row("URL", self.input(Field::DeviceUrl, &self.remote.url_placeholder, cx)))
-                    .child(dim("The device that connects in, and the address it reaches this computer at.".into()).text_size(px(11.5)))
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .child(Button::new("do-generate", "Generate Skill").primary().on_click(cx.listener(|s, _, _, cx| {
-                                s.generate_skill();
-                                cx.notify();
-                            })))
-                            .child(Button::new("cancel-generate", "Cancel").ghost().on_click(cx.listener(|s, _, _, cx| {
-                                s.remote.panel = None;
-                                s.remote.error = None;
-                                cx.notify();
-                            }))),
-                    ),
-            ),
-            Some(Panel::Issued { device, skill, note }) => {
-                let (copy, save) = (skill.clone(), skill.clone());
-                section.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .p_3()
-                        .rounded(px(8.0))
-                        .border_1()
-                        .border_color(rgb(p.edge))
-                        .child(div().font_weight(gpui::FontWeight::MEDIUM).child(format!("Skill for {device}")))
-                        .child(dim(format!(
-                            "Install it on {device} as ~/.claude/skills/{}/SKILL.md. It holds the device's key, which isn't shown anywhere else.",
-                            skill::skill_name()
-                        )).text_size(px(11.5)))
-                        .child(
-                            div()
-                                .id("skill-text")
-                                .max_h(px(220.0))
-                                .overflow_y_scroll()
-                                .p_2()
-                                .rounded(px(6.0))
-                                .bg(rgb(p.deep_bg))
-                                .font_family("Menlo")
-                                .text_size(px(11.0))
-                                .child(skill.clone()),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(Button::new("copy-skill", "Copy").primary().on_click(cx.listener(move |s, _, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
-                                    if let Some(Panel::Issued { note, .. }) = &mut s.remote.panel {
-                                        *note = Some("Copied.".into());
-                                    }
-                                    cx.notify();
-                                })))
-                                .child(Button::new("save-skill", "Save to Downloads").on_click(cx.listener(move |s, _, _, cx| {
-                                    let msg = match remote::save_skill(&save) {
-                                        Ok(path) => {
-                                            let _ = std::process::Command::new("/usr/bin/open").arg("-R").arg(&path).spawn();
-                                            format!("Saved {}.", path.display())
-                                        }
-                                        Err(e) => format!("Couldn't save: {e:#}"),
-                                    };
-                                    if let Some(Panel::Issued { note, .. }) = &mut s.remote.panel {
-                                        *note = Some(msg);
-                                    }
-                                    cx.notify();
-                                })))
-                                .child(Button::new("done-skill", "Done").ghost().on_click(cx.listener(|s, _, _, cx| {
-                                    s.remote.panel = None;
-                                    cx.notify();
-                                })))
-                                .when_some(note.clone(), |d, n| d.child(dim(n).text_size(px(11.5)))),
-                        )
-                        .when(!http.enabled, |d| {
-                            d.child(
-                                div()
-                                    .text_color(rgb(p.warning))
-                                    .text_size(px(11.5))
-                                    .child("The HTTP server is off; turn on Serve over HTTP before the device connects."),
-                            )
-                        }),
-                )
-            }
-        };
-        section.when_some(self.remote.error.clone(), |d, e| {
-            d.child(div().text_color(rgb(p.warning)).child(e))
-        })
+        section
+            .when_some(self.remote.error.clone(), |d, e| {
+                d.child(div().text_color(rgb(p.warning)).child(e))
+            })
+            .child(self.skill_section(cx))
     }
 
     /// Asks GitHub for the latest release, off the main thread. `announce`,
@@ -1256,6 +1314,21 @@ impl Status {
     }
 
     fn on_key(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        // The modal's text is read-only: ⌘A and ⌘C, nothing that edits.
+        if let Some(Panel::Issued { selecting: Some((_, edit)), .. }) = &mut self.remote.panel {
+            let m = ev.keystroke.modifiers;
+            if (m.platform || m.control) && matches!(ev.keystroke.key.as_str(), "a" | "c") {
+                edit.key(ev, cx);
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+        }
+        if ev.keystroke.key == "escape" && matches!(self.remote.panel, Some(Panel::Issued { .. })) {
+            self.remote.panel = None;
+            cx.notify();
+            return;
+        }
         let Some(f) = self.active() else { return };
         let key = ev.keystroke.key.as_str();
         if key == "escape" {
@@ -1282,6 +1355,7 @@ impl Status {
             LineEditKey::Submitted => {
                 match f {
                     Field::HttpPort => self.apply_port(),
+                    Field::ListenOn => self.add_listen_entry(),
                     Field::DeviceName | Field::DeviceUrl => self.generate_skill(),
                     _ => self.save(),
                 }
@@ -1356,7 +1430,8 @@ impl Render for Status {
         let all_granted = self.permissions.iter().all(|p| p.granted);
         let provider = self.config.recipe.provider;
 
-        div()
+        let modal = self.issued_modal(cx).map(IntoElement::into_any_element);
+        let page = div()
             .id("status")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
@@ -1462,14 +1537,14 @@ impl Render for Status {
                                     .items_center()
                                     .gap_3()
                                     .child(div().flex_1().min_w_0().font_weight(gpui::FontWeight::MEDIUM).child(client.label()))
-                                    .child(div().w(px(130.0)).flex_none().child(match (state.found, &state.registration, busy) {
+                                    .child(div().w(px(105.0)).flex_none().child(match (state.found, &state.registration, busy) {
                                         (_, _, true) => status("Working…", false),
                                         (false, _, _) => status("Not found", false),
                                         (true, clients::Registration::Current, _) => status("Installed", true),
                                         (true, clients::Registration::Elsewhere(_), _) => status("Points elsewhere", false),
                                         (true, clients::Registration::Absent, _) => status("Not installed", false),
                                     }))
-                                    .child(div().w(px(180.0)).flex_none().flex().justify_end().gap_2().when(state.found, |d| {
+                                    .child(div().flex_none().flex().justify_end().gap_2().when(state.found, |d| {
                                         d.child(
                                             Button::new(("install", client as usize), if installed { "Reinstall" } else { "Install" })
                                                 // A stale entry needs fixing as much as a missing one.
@@ -1485,7 +1560,7 @@ impl Render for Status {
                                                     .on_click(cx.listener(move |s, _, _, cx| s.install(client, false, cx))),
                                             )
                                         })
-                                    })),
+                                    }))
                             )
                             .when_some(elsewhere, |d, path| {
                                 d.child(
@@ -1651,13 +1726,15 @@ impl Render for Status {
                             })
                             .when_some(self.error.clone(), |d, e| d.child(div().text_color(rgb(p.warning)).child(e))),
                     ),
-            )
+            );
+        // The modal covers the window, not the page that scrolls under it.
+        div().size_full().relative().child(page).children(modal)
     }
 }
 
 pub fn open(service: Arc<Service>, cx: &mut App) -> Option<gpui::WindowHandle<Status>> {
     use gpui::{size, Bounds, TitlebarOptions, WindowBounds, WindowOptions};
-    let bounds = Bounds::centered(None, size(px(560.0), px(720.0)), cx);
+    let bounds = Bounds::centered(None, size(px(640.0), px(720.0)), cx);
     super::native::set_regular(true);
     let handle = cx
         .open_window(
