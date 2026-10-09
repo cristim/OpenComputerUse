@@ -476,3 +476,150 @@ pub fn acquire_phone(
 }
 
 /// Whether `xcodebuild` refused the runner for its signing.
+fn is_signing_failure(text: &str) -> bool {
+    let t = text.to_ascii_lowercase();
+    [
+        "provisioning profile",
+        "0xe80080",
+        "code signature",
+        "certificate has expired",
+        "has expired",
+    ]
+    .iter()
+    .any(|p| t.contains(p))
+}
+
+/// Builds (or reuses) the runner and starts it on the phone.
+fn start_device_runner(
+    cache: &Path,
+    team: &str,
+    phone: &Phone,
+) -> Result<(String, Option<crate::lease::Cleanup>)> {
+    let runner = wda::device_runner(cache, team, &phone.udid)?;
+    let products = runner
+        .parent()
+        .and_then(Path::parent)
+        .context("WebDriverAgent's build has no products folder")?;
+    let xctestrun = std::fs::read_dir(products)?
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|e| e == "xctestrun"))
+        .context("WebDriverAgent's build has no .xctestrun file")?;
+    let logs = cache.join("logs");
+    std::fs::create_dir_all(&logs)?;
+    let log = logs.join(format!("wda-{}.log", phone.udid));
+    let mut c = xcrun();
+    c.args(["xcodebuild", "test-without-building", "-xctestrun"])
+        .arg(&xctestrun)
+        .arg("-destination")
+        .arg(format!("id={}", phone.udid))
+        // Passed to the runner as USE_PORT.
+        .env("TEST_RUNNER_USE_PORT", "8100");
+    log::info!("starting WebDriverAgent on {}", phone.name);
+    let mut child = proc::spawn_detached(c, &log)?;
+    let base = match wait_for_device_runner(&mut child, &log, phone) {
+        Ok(base) => base,
+        Err(e) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e);
+        }
+    };
+    Ok((
+        base,
+        Some(Box::new(move || {
+            // Ending the test run stops WebDriverAgent with it.
+            let _ = child.kill();
+            let _ = child.wait();
+        }) as crate::lease::Cleanup),
+    ))
+}
+
+/// Waits for the device runner to say where it serves, and answers there
+/// or at the CoreDevice tunnel.
+fn wait_for_device_runner(
+    child: &mut std::process::Child,
+    log: &Path,
+    phone: &Phone,
+) -> Result<String> {
+    let start = std::time::Instant::now();
+    loop {
+        let text = std::fs::read_to_string(log).unwrap_or_default();
+        if let Some(url) = text
+            .split("ServerURLHere->")
+            .nth(1)
+            .and_then(|rest| rest.split("<-ServerURLHere").next())
+        {
+            let url = url.trim().trim_end_matches('/').to_string();
+            if wda::Wda::new(&url)
+                .wait_ready(Duration::from_secs(15))
+                .is_ok()
+            {
+                return Ok(url);
+            }
+            // Not reachable on the network (a USB-only connection): the
+            // tunnel reaches any port on the device.
+            let tunnel = format!("http://{}:8100", tunnel_address(phone)?);
+            wda::Wda::new(&tunnel).wait_ready(Duration::from_secs(15))?;
+            return Ok(tunnel);
+        }
+        if let Some(status) = child.try_wait()? {
+            if text.contains("Failed to initialize for UI testing") {
+                bail!(
+                    "{} didn't allow UI automation: unlock it, start the session again, and \
+                     approve the prompt to allow it (Face ID, Touch ID or the passcode)",
+                    phone.name
+                );
+            }
+            bail!(
+                "WebDriverAgent stopped on {} ({status}):\n{}",
+                phone.name,
+                proc::log_tail(log, 1500)
+            );
+        }
+        let elapsed = start.elapsed();
+        if text.contains("is locked") && elapsed > Duration::from_secs(90) {
+            bail!(
+                "unlock {} and try again: Xcode can't start WebDriverAgent while it is locked",
+                phone.name
+            );
+        }
+        if elapsed > Duration::from_secs(240) {
+            bail!(
+                "WebDriverAgent didn't start on {} in 4 minutes (log: {}):\n{}",
+                phone.name,
+                log.display(),
+                proc::log_tail(log, 1000)
+            );
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// Where this Mac reaches the device: CoreDevice's tunnel address, which
+/// any port on the device answers at.
+fn tunnel_address(phone: &Phone) -> Result<String> {
+    let v = devicectl(
+        &["device", "info", "details", "--device", &phone.id],
+        Duration::from_secs(60),
+    )?;
+    let ip = v["connectionProperties"]["tunnelIPAddress"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            anyhow!(
+                "{} has no network tunnel to this Mac; reconnect it",
+                phone.name
+            )
+        })?;
+    Ok(if ip.contains(':') {
+        format!("[{ip}]")
+    } else {
+        ip.to_string()
+    })
+}
+
+/// Where downloads and builds are kept.
+pub fn cache_dir(base: &Path) -> PathBuf {
+    base.join("ios")
+}
