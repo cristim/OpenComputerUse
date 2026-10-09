@@ -472,3 +472,39 @@ pub fn answer(app_pid: i32, host: &WindowInfo, target: &Target, paths: &[PathBuf
                     Some("AXBrowser" | "AXScrollArea" | "AXOutline" | "AXList")
                 ) && c.string("AXDescription").as_deref() != Some("sidebar")
             }) {
+                let _ = view.set("AXFocused", CFBoolean::new(true));
+            }
+            go_to(app_pid, target, dir)?;
+            let _ = field.set("AXFocused", CFBoolean::new(true));
+            field.set("AXValue", &ax::cf_string(&name.to_string_lossy()))?;
+            sleep(Duration::from_millis(150));
+            press_button(app_pid, host, "AXDefaultButton", "Save")?;
+        }
+        Kind::Open => {
+            for p in paths {
+                if !p.exists() {
+                    bail!("there is no {}", p.display());
+                }
+            }
+            let dir = paths[0].parent().unwrap_or(Path::new("/"));
+            if paths.iter().any(|p| p.parent() != Some(dir)) {
+                bail!("several paths have to be in one folder");
+            }
+            // Going to the first selects it; the rest are added to it.
+            go_to(app_pid, target, &paths[0])?;
+            if paths.len() > 1 {
+                let names: Vec<String> = paths[1..]
+                    .iter()
+                    .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                    .collect();
+                select_more(&panel, target, &names)?;
+            }
+            sleep(Duration::from_millis(150));
+            press_button(app_pid, host, "AXDefaultButton", "Open")?;
+        }
+    }
+    if !gone() {
+        bail!("the panel is still open: look at it for a message (a file to replace, a type it refuses)");
+    }
+    Ok(())
+}
