@@ -827,3 +827,387 @@ impl Bus {
         let address = address.trim().to_string();
         if address.is_empty() {
             drop(bus(child, address));
+            bail!("dbus-daemon printed no address");
+        }
+        log::info!("a private session bus at {address}");
+        Ok(Arc::new(bus(child, address)))
+    }
+
+    /// The address to hand an app in `DBUS_SESSION_BUS_ADDRESS`.
+    pub fn address(&self) -> &str {
+        &self.address
+    }
+}
+
+impl Drop for Bus {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// A fresh directory, mode 0700, for the bus's config and socket. Created
+/// rather than reused, so a directory someone else made first is an error,
+/// not a place we write into.
+fn private_dir() -> Result<PathBuf> {
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|d| d.is_dir())
+        .unwrap_or_else(std::env::temp_dir);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    let dir = base.join(format!("ocu-bus-{}-{nanos:x}", std::process::id()));
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder
+        .create(&dir)
+        .map_err(|e| anyhow!("making {}: {e}", dir.display()))?;
+    Ok(dir)
+}
+
+/// A session bus listening in `dir`. Permissive, since its one client is the
+/// app we started.
+fn bus_config(dir: &Path) -> String {
+    // A D-Bus address value, percent-encoded, which also leaves nothing for
+    // XML to escape.
+    let mut listen = String::new();
+    for byte in dir.to_string_lossy().bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'/' | b'.' => {
+                listen.push(byte as char)
+            }
+            _ => listen.push_str(&format!("%{byte:02x}")),
+        }
+    }
+    format!(
+        r#"<!DOCTYPE busconfig PUBLIC
+ "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <type>session</type>
+  <listen>unix:dir={listen}</listen>
+  <policy context="default">
+    <allow send_destination="*"/>
+    <allow receive_sender="*"/>
+    <allow own="*"/>
+  </policy>
+</busconfig>
+"#
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(save: bool, multiple: bool) -> Waiting {
+        Waiting {
+            token: "/x".into(),
+            save,
+            multiple,
+            folders: false,
+        }
+    }
+
+    #[test]
+    fn encodes_a_uri() {
+        assert_eq!(
+            file_uri(Path::new("/home/a/Documents/a b.txt")),
+            "file:///home/a/Documents/a%20b.txt"
+        );
+        assert_eq!(file_uri(Path::new("/a#b?c")), "file:///a%23b%3Fc");
+        assert_eq!(file_uri(Path::new("/home/a/b.txt")), "file:///home/a/b.txt");
+    }
+
+    #[test]
+    fn makes_the_request_path_a_client_expects() {
+        assert_eq!(
+            request_path(Some(":1.42"), Some("gtk123"), 7),
+            "/org/freedesktop/portal/desktop/request/1_42/gtk123"
+        );
+        // A token that is not a path element is not used.
+        assert_eq!(
+            request_path(Some(":1.42"), Some("a/b"), 7),
+            "/org/freedesktop/portal/desktop/request/1_42/ocu7"
+        );
+    }
+
+    #[test]
+    fn refuses_more_than_a_save_takes() {
+        let dir = std::env::temp_dir();
+        let two = vec![dir.join("ocu-a.txt"), dir.join("ocu-b.txt")];
+        assert!(
+            check(&request(true, false), &two).is_err(),
+            "a save takes one"
+        );
+        assert!(
+            check(&request(false, false), &two).is_err(),
+            "one file asked"
+        );
+        let listed = request(false, true);
+        assert!(check(&listed, &two).is_err(), "and they do not exist");
+        for p in &two {
+            std::fs::write(p, b"x").unwrap();
+        }
+        assert!(check(&listed, &two).is_ok());
+        assert!(check(&request(false, false), &two).is_err());
+        for p in &two {
+            std::fs::remove_file(p).ok();
+        }
+    }
+
+    #[test]
+    fn takes_no_paths_as_a_cancel() {
+        assert!(check(&request(true, false), &[]).is_ok());
+        assert!(check(&request(false, false), &[]).is_ok());
+    }
+
+    #[test]
+    fn refuses_a_missing_file() {
+        assert!(check(&request(false, false), &[PathBuf::from("/no/such/thing")]).is_err());
+    }
+
+    #[test]
+    fn keeps_save_files_names_inside_the_folder() {
+        let files = vec![b"a.txt\0".to_vec(), b"../../b.txt\0".to_vec()];
+        let value = OwnedValue::try_from(Value::from(files)).unwrap();
+        let options = HashMap::from([("files".to_string(), value)]);
+        assert_eq!(
+            file_names(&options),
+            vec![PathBuf::from("a.txt"), PathBuf::from("b.txt")]
+        );
+    }
+
+    /// Drives the real interface over a private bus, with a stub standing in
+    /// for the user's real bus so forwarding can be exercised too. Skipped
+    /// where there is no `dbus-daemon`.
+    #[cfg(unix)]
+    mod over_a_bus {
+        use super::*;
+        use zbus::zvariant::{OwnedObjectPath, Str};
+
+        /// A FileChooser proxy on the app's bus, and the portal handle.
+        async fn pair() -> Option<(Arc<Bus>, Arc<Portal>, Connection, zbus::Proxy<'static>)> {
+            pair_with_upstream(None).await
+        }
+
+        async fn pair_with_upstream(
+            upstream: Option<String>,
+        ) -> Option<(Arc<Bus>, Arc<Portal>, Connection, zbus::Proxy<'static>)> {
+            let bus = Bus::start().ok()?;
+            let address = bus.address().to_string();
+            let portal = tokio::task::spawn_blocking(move || Portal::start(&address, upstream))
+                .await
+                .unwrap()
+                .expect("claiming the name");
+            let client = zbus::connection::Builder::address(bus.address())
+                .ok()?
+                .build()
+                .await
+                .expect("connecting to the app bus");
+            let proxy = zbus::Proxy::new(&client, DESKTOP, DESKTOP_PATH, FILE_CHOOSER)
+                .await
+                .expect("a client proxy");
+            Some((bus, portal, client, proxy))
+        }
+
+        async fn within<F: std::future::Future>(f: F) -> F::Output {
+            tokio::time::timeout(Duration::from_secs(20), f)
+                .await
+                .expect("the portal did not answer in time")
+        }
+
+        async fn ask(
+            proxy: &zbus::Proxy<'static>,
+            member: &str,
+            options: &[(&'static str, bool)],
+        ) -> String {
+            let options: HashMap<Str, OwnedValue> = options
+                .iter()
+                .map(|&(k, v)| (Str::from(k), OwnedValue::from(v)))
+                .collect();
+            within(async move {
+                let path: OwnedObjectPath = proxy
+                    .call(member, &(String::new(), String::new(), options))
+                    .await
+                    .expect("calling the chooser");
+                path.as_str().to_string()
+            })
+            .await
+        }
+
+        /// The Response on one request's path, matched on the Request
+        /// interface it comes on rather than the FileChooser one.
+        async fn responses_on(client: &Connection, path: &str) -> zbus::MessageStream {
+            let rule = MatchRule::builder()
+                .path(path.to_string())
+                .unwrap()
+                .interface(REQUEST)
+                .unwrap()
+                .member("Response")
+                .unwrap()
+                .build();
+            zbus::MessageStream::for_match_rule(rule, client, Some(4))
+                .await
+                .expect("listening for the answer")
+        }
+
+        async fn response(stream: &mut zbus::MessageStream) -> (u32, HashMap<String, OwnedValue>) {
+            let answer = within(stream.next()).await.expect("an answer");
+            answer
+                .expect("the signal itself")
+                .body()
+                .deserialize::<(u32, HashMap<String, OwnedValue>)>()
+                .expect("the answer's shape")
+        }
+
+        #[tokio::test]
+        async fn answers_a_chooser_over_the_bus() {
+            let Some((_bus, portal, client, proxy)) = pair().await else {
+                eprintln!("no dbus-daemon here; skipping");
+                return;
+            };
+            let file = std::env::temp_dir().join("ocu-portal-test.txt");
+            std::fs::write(&file, b"x").unwrap();
+
+            let token = ask(&proxy, "OpenFile", &[]).await;
+            assert_eq!(portal.waiting().expect("the app is waiting").token, token);
+
+            let mut answers = responses_on(&client, &token).await;
+            portal
+                .answer(&token, std::slice::from_ref(&file))
+                .expect("answering");
+            let (code, results) = response(&mut answers).await;
+            assert_eq!(code, 0, "a successful pick");
+            let uris = Vec::<String>::try_from(results["uris"].try_clone().unwrap())
+                .expect("uris is a list of strings");
+            assert_eq!(uris, vec![file_uri(&file)]);
+            std::fs::remove_file(&file).ok();
+        }
+
+        #[tokio::test]
+        async fn a_cancel_reaches_the_app_as_a_cancelled_answer() {
+            let Some((_bus, portal, client, proxy)) = pair().await else {
+                eprintln!("no dbus-daemon here; skipping");
+                return;
+            };
+            let token = ask(&proxy, "OpenFile", &[]).await;
+            let mut answers = responses_on(&client, &token).await;
+            portal.answer(&token, &[]).expect("cancelling");
+            let (code, results) = response(&mut answers).await;
+            assert_eq!(code, 1, "a cancel, which is the portal's 1");
+            let uris = Vec::<String>::try_from(results["uris"].try_clone().unwrap())
+                .expect("uris, even when empty");
+            assert!(uris.is_empty(), "and nothing picked");
+            assert!(portal.waiting().is_none(), "a cancel ends the request");
+        }
+
+        #[tokio::test]
+        async fn records_what_each_call_asked_for() {
+            let Some((_bus, portal, _client, proxy)) = pair().await else {
+                eprintln!("no dbus-daemon here; skipping");
+                return;
+            };
+            let save = ask(&proxy, "SaveFile", &[]).await;
+            assert!(portal.waiting().expect("waiting").save);
+            let several = ask(&proxy, "OpenFile", &[("multiple", true)]).await;
+            let waiting = portal.waiting().expect("waiting");
+            assert!(!waiting.save);
+            assert!(waiting.multiple);
+            assert_ne!(save, several, "each request gets its own path");
+            ask(&proxy, "OpenFile", &[("directory", true)]).await;
+            assert!(portal.waiting().expect("waiting").folders);
+            let version: u32 = proxy.get_property("version").await.expect("version");
+            assert_eq!(version, 3);
+        }
+
+        #[tokio::test]
+        async fn refuses_an_answer_the_chooser_did_not_ask_for() {
+            let Some((_bus, portal, _client, proxy)) = pair().await else {
+                eprintln!("no dbus-daemon here; skipping");
+                return;
+            };
+            let token = ask(&proxy, "OpenFile", &[]).await;
+            let two = vec![
+                std::env::temp_dir().join("ocu-a.txt"),
+                std::env::temp_dir().join("ocu-b.txt"),
+            ];
+            assert!(portal.answer(&token, &two).is_err());
+            assert_eq!(portal.waiting().map(|w| w.token), Some(token));
+        }
+
+        /// A call the portal does not answer is forwarded to the user's bus
+        /// and its reply comes back: here, a stub `Ping` on a forwarded name.
+        #[tokio::test]
+        async fn forwards_an_unknown_call_to_the_real_bus() {
+            // The stub "real" bus, with a service under a forwarded name.
+            let Ok(real) = Bus::start() else {
+                eprintln!("no dbus-daemon here; skipping");
+                return;
+            };
+            let service = zbus::connection::Builder::address(real.address())
+                .unwrap()
+                .name("org.freedesktop.Notifications")
+                .unwrap()
+                .serve_at("/org/freedesktop/Notifications", Stub)
+                .unwrap()
+                .build()
+                .await
+                .expect("the stub service");
+            let _ = &service;
+
+            let Some((_bus, _portal, client, _proxy)) =
+                pair_with_upstream(Some(real.address().to_string())).await
+            else {
+                return;
+            };
+            let notifications = zbus::Proxy::new(
+                &client,
+                "org.freedesktop.Notifications",
+                "/org/freedesktop/Notifications",
+                "org.example.Stub",
+            )
+            .await
+            .expect("a proxy to the forwarded name");
+            let echoed: String = within(notifications.call("Echo", &("hi",)))
+                .await
+                .expect("the forwarded call's reply");
+            assert_eq!(echoed, "hi", "the real service answered through the bridge");
+        }
+
+        /// A call with no real bus to forward to fails cleanly rather than
+        /// hanging the app.
+        #[tokio::test]
+        async fn a_call_with_nowhere_to_forward_errors() {
+            let Some((_bus, _portal, client, _proxy)) = pair().await else {
+                eprintln!("no dbus-daemon here; skipping");
+                return;
+            };
+            let stub = zbus::Proxy::new(
+                &client,
+                "org.freedesktop.secrets",
+                "/org/freedesktop/secrets",
+                "org.example.Stub",
+            )
+            .await
+            .expect("a proxy");
+            let answer: zbus::Result<String> = within(stub.call("Echo", &("hi",))).await;
+            assert!(
+                answer.is_err(),
+                "no bus to forward to is an error, not a hang"
+            );
+        }
+
+        struct Stub;
+
+        #[zbus::interface(name = "org.example.Stub")]
+        impl Stub {
+            async fn echo(&self, text: String) -> String {
+                text
+            }
+        }
+    }
+}
