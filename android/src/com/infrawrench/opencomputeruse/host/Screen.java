@@ -405,3 +405,4 @@ final class Screen {
             Thread.currentThread().interrupt();
         }
     }
+}
