@@ -426,3 +426,281 @@ impl AndroidSession {
             let text = String::from_utf8_lossy(&out);
             if text.contains("<hierarchy") {
                 return tree::parse_uiautomator(&text);
+            }
+            // "could not get idle state" while something animates.
+            last = Some(text.trim().to_string());
+            std::thread::sleep(Duration::from_millis(400));
+        }
+        bail!(
+            "uiautomator couldn't read the screen: {}",
+            last.unwrap_or_default()
+        )
+    }
+}
+
+const KEYCODE_ENTER: u32 = 66;
+const KEYCODE_DEL: u32 = 67;
+const KEYCODE_A: u32 = 29;
+const KEYCODE_CTRL_LEFT: u32 = 113;
+const KEYCODE_SHIFT_LEFT: u32 = 59;
+const KEYCODE_ALT_LEFT: u32 = 57;
+const KEYCODE_META_LEFT: u32 = 117;
+
+fn meta_state(code: u32) -> u32 {
+    match code {
+        KEYCODE_SHIFT_LEFT => 0x1 | 0x40,
+        KEYCODE_ALT_LEFT => 0x2 | 0x10,
+        KEYCODE_CTRL_LEFT => 0x1000 | 0x2000,
+        KEYCODE_META_LEFT => 0x10000 | 0x20000,
+        _ => 0,
+    }
+}
+
+fn button_code(b: Button) -> u32 {
+    match b {
+        Button::Home => 3,
+        Button::Back => 4,
+        Button::Recents => 187,
+        Button::Power => 26,
+        Button::VolumeUp => 24,
+        Button::VolumeDown => 25,
+        Button::Menu => 82,
+    }
+}
+
+fn chord_codes(c: &Chord) -> Result<Vec<u32>> {
+    let mut codes = Vec::new();
+    if c.modifiers.ctrl {
+        codes.push(KEYCODE_CTRL_LEFT);
+    }
+    if c.modifiers.shift {
+        codes.push(KEYCODE_SHIFT_LEFT);
+    }
+    if c.modifiers.alt {
+        codes.push(KEYCODE_ALT_LEFT);
+    }
+    if c.modifiers.meta {
+        codes.push(KEYCODE_META_LEFT);
+    }
+    let Some(key) = c.key else {
+        bail!("a modifier alone does nothing on Android");
+    };
+    codes.push(key_code(key)?);
+    Ok(codes)
+}
+
+fn key_code(key: Key) -> Result<u32> {
+    Ok(match key {
+        Key::Named(n) => match n {
+            NamedKey::Enter => KEYCODE_ENTER,
+            NamedKey::Tab => 61,
+            NamedKey::Escape => 111,
+            NamedKey::Backspace => KEYCODE_DEL,
+            NamedKey::Delete => 112,
+            NamedKey::Space => 62,
+            NamedKey::Up => 19,
+            NamedKey::Down => 20,
+            NamedKey::Left => 21,
+            NamedKey::Right => 22,
+            // "home" is the Home button on phones; this is the editing key.
+            NamedKey::Home => 122,
+            NamedKey::End => 123,
+            NamedKey::PageUp => 92,
+            NamedKey::PageDown => 93,
+            NamedKey::Insert => 124,
+            NamedKey::CapsLock => 115,
+            NamedKey::F(n) if (1..=12).contains(&n) => 131 + n as u32 - 1,
+            NamedKey::F(n) => bail!("Android has no F{n} key"),
+        },
+        Key::Char(c) => match c {
+            'a'..='z' => 29 + (c as u32 - 'a' as u32),
+            '0'..='9' => 7 + (c as u32 - '0' as u32),
+            ' ' => 62,
+            ',' => 55,
+            '.' => 56,
+            '`' => 68,
+            '-' => 69,
+            '=' => 70,
+            '[' => 71,
+            ']' => 72,
+            '\\' => 73,
+            ';' => 74,
+            '\'' => 75,
+            '/' => 76,
+            '@' => 77,
+            '+' => 81,
+            '*' => 17,
+            '#' => 18,
+            other => bail!("no Android key for \"{other}\"; type_text types it"),
+        },
+    })
+}
+
+impl Session for AndroidSession {
+    fn describe(&self) -> Description {
+        Description {
+            backend: Some(self.backend.to_string()),
+            app: self.package.clone(),
+            pid: self.adb.pid_of(&self.package),
+            details: self.notes.clone(),
+        }
+    }
+
+    fn windows(&mut self) -> Result<Vec<WindowInfo>> {
+        let (w, h) = self.size_points();
+        Ok(vec![WindowInfo {
+            id: self.display as u64,
+            title: self.package.clone(),
+            frame: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: w,
+                height: h,
+            },
+            on_screen: self.display == 0,
+        }])
+    }
+
+    fn screenshot(&mut self, _window: Option<u64>) -> Result<Screenshot> {
+        // The helper pictures only its own displays; screencap is quicker
+        // for the device's screen.
+        if let Some(h) = self.helper.as_mut().filter(|_| self.display != 0) {
+            // The helper scales before encoding, which is much quicker on
+            // the phone than a full-size picture.
+            let r = h.call(
+                "screenshot",
+                json!({ "display": self.display, "scale": 1.0 / self.scale }),
+            )?;
+            use base64::Engine as _;
+            let png = base64::engine::general_purpose::STANDARD
+                .decode(r["png"].as_str().context("the helper sent no picture")?)?;
+            let size = |k: &str| r[k].as_u64().unwrap_or(0) as u32;
+            return Ok(Screenshot {
+                window_id: Some(self.display as u64),
+                width: size("width"),
+                height: size("height"),
+                png,
+            });
+        }
+        let png = self.adb.exec_out("screencap -p", Duration::from_secs(20))?;
+        if png.len() < 8 || &png[1..4] != b"PNG" {
+            bail!(
+                "the device sent no picture: {}",
+                crate::proc::clip(String::from_utf8_lossy(&png).trim(), 300)
+            );
+        }
+        let (png, width, height) = picture::to_points(&png, self.scale)?;
+        Ok(Screenshot {
+            window_id: Some(self.display as u64),
+            width,
+            height,
+            png,
+        })
+    }
+
+    fn ui_tree(&mut self, _window: Option<u64>, opts: &TreeOptions) -> Result<UiNode> {
+        let roots = self.raw_tree()?;
+        self.elements = Elements::default();
+        Ok(tree::build(
+            &roots,
+            &self.package,
+            self.scale,
+            opts,
+            &mut self.elements,
+        ))
+    }
+
+    fn perform(&mut self, _window: Option<u64>, action: &Action) -> Result<()> {
+        match action {
+            Action::Click {
+                x,
+                y,
+                button,
+                count,
+                ..
+            } => match button {
+                MouseButton::Left => {
+                    for _ in 0..(*count).max(1) {
+                        self.tap(*x, *y)?;
+                    }
+                    Ok(())
+                }
+                // A touch screen's secondary click is a long press.
+                MouseButton::Right => self.long_press(*x, *y),
+                MouseButton::Middle => bail!("touch screens have no middle button"),
+            },
+            Action::MoveMouse { .. } => {
+                bail!("touch screens have no pointer to hover with; click or drag instead")
+            }
+            Action::Drag {
+                from_x,
+                from_y,
+                to_x,
+                to_y,
+                ..
+            } => self.swipe((*from_x, *from_y), (*to_x, *to_y), 600),
+            Action::Scroll { x, y, dx, dy } => self.scroll(*x, *y, *dx, *dy),
+            Action::TypeText { text } => self.type_text(text),
+            Action::PressKey { keys } => self.press(keys),
+            Action::ElementAction { element, name } => {
+                self.element_action(element, name.as_deref())
+            }
+            Action::SetValue { element, value } => self.set_value(element, value),
+            Action::Focus { element } => self.element_action(element, Some("focus")),
+            Action::Wait { ms } => {
+                std::thread::sleep(Duration::from_millis(*ms));
+                Ok(())
+            }
+        }
+    }
+
+    fn is_alive(&mut self) -> bool {
+        !self.closed && self.adb.is_online()
+    }
+
+    fn close(&mut self) {
+        if self.closed {
+            return;
+        }
+        self.closed = true;
+        if self.started {
+            let _ = self
+                .adb
+                .shell(&format!("am force-stop {}", sh_quote(&self.package)));
+        }
+        if let Some(mut h) = self.helper.take().filter(|_| self.display != 0) {
+            let _ = h.call_timeout(
+                "release_display",
+                json!({ "display": self.display }),
+                Duration::from_secs(5),
+            );
+        }
+        log::info!("ended {} on {}", self.activity, self.adb.serial);
+    }
+}
+
+impl Drop for AndroidSession {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ocu_core::keys::parse_chord;
+
+    #[test]
+    fn chords_map_to_keycodes() {
+        assert_eq!(
+            chord_codes(&parse_chord("ctrl+a").unwrap()).unwrap(),
+            vec![113, 29]
+        );
+        assert_eq!(
+            chord_codes(&parse_chord("enter").unwrap()).unwrap(),
+            vec![66]
+        );
+        assert_eq!(chord_codes(&parse_chord("f5").unwrap()).unwrap(), vec![135]);
+        assert!(chord_codes(&parse_chord("shift").unwrap()).is_err());
+    }
+}
