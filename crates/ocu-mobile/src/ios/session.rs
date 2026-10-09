@@ -251,3 +251,160 @@ impl IosSession {
         self.type_text(value)
     }
 }
+
+fn chord_text(c: &Chord) -> Result<String> {
+    if c.modifiers.ctrl || c.modifiers.alt || c.modifiers.meta {
+        bail!("iOS takes no keyboard shortcuts; use the app's buttons or element_action");
+    }
+    let Some(key) = c.key else {
+        bail!("a modifier alone does nothing on iOS");
+    };
+    Ok(match key {
+        Key::Named(n) => match n {
+            NamedKey::Enter => "\n".into(),
+            NamedKey::Tab => "\t".into(),
+            NamedKey::Backspace => "\u{8}".into(),
+            NamedKey::Delete => "\u{7f}".into(),
+            NamedKey::Space => " ".into(),
+            NamedKey::Escape => "\u{1b}".into(),
+            other => bail!("iOS's keyboard has no {other:?} key"),
+        },
+        Key::Char(ch) if c.modifiers.shift => ch.to_uppercase().collect(),
+        Key::Char(ch) => ch.to_string(),
+    })
+}
+
+impl Session for IosSession {
+    fn describe(&self) -> Description {
+        Description {
+            backend: Some(self.backend.to_string()),
+            app: self.bundle.clone(),
+            pid: None,
+            details: self.notes.clone(),
+        }
+    }
+
+    fn windows(&mut self) -> Result<Vec<WindowInfo>> {
+        Ok(vec![WindowInfo {
+            id: 0,
+            title: self.bundle.clone(),
+            frame: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: self.size.0,
+                height: self.size.1,
+            },
+            on_screen: false,
+        }])
+    }
+
+    fn screenshot(&mut self, _window: Option<u64>) -> Result<Screenshot> {
+        let v = self.wda.get("/screenshot")?;
+        let png = base64::engine::general_purpose::STANDARD
+            .decode(v.as_str().context("WebDriverAgent sent no picture")?)?;
+        let (png, width, height) = picture::to_points(&png, self.scale)?;
+        Ok(Screenshot {
+            window_id: Some(0),
+            width,
+            height,
+            png,
+        })
+    }
+
+    fn ui_tree(&mut self, _window: Option<u64>, opts: &TreeOptions) -> Result<UiNode> {
+        let source = self.wda.call(
+            "/source?format=json&excluded_attributes=visible,accessible",
+            None,
+        )?;
+        self.elements = Elements::default();
+        Ok(tree::build(
+            &source,
+            &self.bundle,
+            self.size,
+            opts,
+            &mut self.elements,
+        ))
+    }
+
+    fn perform(&mut self, _window: Option<u64>, action: &Action) -> Result<()> {
+        match action {
+            Action::Click {
+                x,
+                y,
+                button,
+                count,
+                ..
+            } => match (button, count) {
+                (MouseButton::Left, 2) => {
+                    self.wda
+                        .call("/wda/doubleTap", Some(json!({ "x": x, "y": y })))?;
+                    Ok(())
+                }
+                (MouseButton::Left, n) => {
+                    for _ in 0..(*n).max(1) {
+                        self.tap(*x, *y)?;
+                    }
+                    Ok(())
+                }
+                (MouseButton::Right, _) => {
+                    self.wda.call(
+                        "/wda/touchAndHold",
+                        Some(json!({ "x": x, "y": y, "duration": 1.0 })),
+                    )?;
+                    Ok(())
+                }
+                (MouseButton::Middle, _) => bail!("touch screens have no middle button"),
+            },
+            Action::MoveMouse { .. } => {
+                bail!("touch screens have no pointer to hover with; click or drag instead")
+            }
+            Action::Drag {
+                from_x,
+                from_y,
+                to_x,
+                to_y,
+                ..
+            } => self.swipe((*from_x, *from_y), (*to_x, *to_y), 600, 500),
+            Action::Scroll { x, y, dx, dy } => {
+                let (w, h) = self.size;
+                let clamp = |v: f64, max: f64| v.clamp(1.0, (max - 1.0).max(1.0));
+                self.swipe((*x, *y), (clamp(x - dx, w), clamp(y - dy, h)), 50, 300)
+            }
+            Action::TypeText { text } => self.type_text(text),
+            Action::PressKey { keys } => self.press(keys),
+            Action::ElementAction { element, name } => {
+                self.element_action(element, name.as_deref())
+            }
+            Action::SetValue { element, value } => self.set_value(element, value),
+            Action::Focus { element } => self.element_action(element, Some("focus")),
+            Action::Wait { ms } => {
+                std::thread::sleep(Duration::from_millis(*ms));
+                Ok(())
+            }
+        }
+    }
+
+    fn is_alive(&mut self) -> bool {
+        !self.closed && self.wda.is_ready()
+    }
+
+    fn close(&mut self) {
+        if self.closed {
+            return;
+        }
+        self.closed = true;
+        if self.started {
+            let _ = self.wda.call(
+                "/wda/apps/terminate",
+                Some(json!({ "bundleId": self.bundle })),
+            );
+        }
+        self.wda.end_session();
+    }
+}
+
+impl Drop for IosSession {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
