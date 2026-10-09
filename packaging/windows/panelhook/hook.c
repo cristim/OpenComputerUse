@@ -257,3 +257,403 @@ static int utf8_next(const char **p, wchar_t out[2])
         out[0] = (wchar_t)(0xd800 + (cp >> 10));
         out[1] = (wchar_t)(0xdc00 + (cp & 0x3ff));
         return 2;
+    }
+    out[0] = (wchar_t)cp;
+    return 1;
+}
+
+/* Reads the reply's "paths" array into out[]. Returns how many paths it
+   holds, 0 for a cancel, or -1 for a reply this cannot follow in full: no
+   "paths", a path or escape cut short, a path too long, or too many paths.
+   Callers treat -1 as no answer and show the real dialog. */
+static int parse_paths(const char *json, wchar_t out[][MAX_PATH_LEN])
+{
+    const char *p = find_str(json, "\"paths\"");
+    if (!p) return -1;
+    p = find_char(p, '[');
+    if (!p) return -1;
+    p++;
+
+    int n = 0;
+    while (*p && *p != ']') {
+        if (*p != '"') {
+            p++;
+            continue;
+        }
+        p++; /* the opening quote */
+        if (n == MAX_PATHS) return -1;
+        wchar_t *w = out[n];
+        int i = 0;
+        while (*p && *p != '"') {
+            wchar_t ch[2];
+            int units = 1;
+            if (*p == '\\') {
+                p++;
+                if (*p == 'u') {
+                    unsigned code = 0;
+                    /* Stops at the first non-digit, the end included, so
+                       nothing past the reply is read. */
+                    for (int k = 1; k <= 4; k++) {
+                        int d = hex_digit(p[k]);
+                        if (d < 0) return -1;
+                        code = (code << 4) | (unsigned)d;
+                    }
+                    p += 5;
+                    /* Kept as it comes, surrogates too: a path is UTF-16
+                       units, and a pair arrives as two escapes. */
+                    ch[0] = (wchar_t)code;
+                } else {
+                    switch (*p) {
+                    case '\0': return -1; /* the reply ends in a backslash */
+                    case 'n': ch[0] = L'\n'; break;
+                    case 't': ch[0] = L'\t'; break;
+                    case 'r': ch[0] = L'\r'; break;
+                    case 'b': ch[0] = L'\b'; break;
+                    case 'f': ch[0] = L'\f'; break;
+                    default: ch[0] = (wchar_t)(unsigned char)*p; break;
+                    }
+                    p++;
+                }
+            } else {
+                units = utf8_next(&p, ch);
+            }
+            if (i + units > MAX_PATH_LEN - 1) return -1;
+            for (int k = 0; k < units; k++) w[i++] = ch[k];
+        }
+        if (*p != '"') return -1; /* the reply ends inside a path */
+        p++;
+        w[i] = 0;
+        n++;
+    }
+    return *p == ']' ? n : -1;
+}
+
+/* --------------------------------------------------------------- pipe */
+
+static void disconnect(void)
+{
+    if (g_pipe == INVALID_HANDLE_VALUE) return;
+    CloseHandle(g_pipe);
+    g_pipe = INVALID_HANDLE_VALUE;
+}
+
+/* Connects to the agent if not already. The agent makes a fresh pipe
+   instance as soon as one is taken, but two apps connecting at once can
+   find every instance busy for a moment, so that is waited out briefly. */
+static BOOL connect_agent(void)
+{
+    if (g_pipe != INVALID_HANDLE_VALUE) return TRUE;
+    for (int tries = 0; tries < 3; tries++) {
+        g_pipe = CreateFileW(g_pipe_name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING,
+                             FILE_ATTRIBUTE_NORMAL, NULL);
+        if (g_pipe != INVALID_HANDLE_VALUE) {
+            DWORD mode = PIPE_READMODE_BYTE;
+            if (SetNamedPipeHandleState(g_pipe, &mode, NULL, NULL)) return TRUE;
+            disconnect();
+            return FALSE;
+        }
+        if (GetLastError() != ERROR_PIPE_BUSY || !WaitNamedPipeW(g_pipe_name, 2000))
+            return FALSE;
+    }
+    return FALSE;
+}
+
+/* Reads one line from the pipe into g_reply, giving up after
+   AGENT_TIMEOUT_MS. Polling rather than a blocking read, because a blocking
+   one has no timeout to give and would hang the app if the agent wedged.
+   Returns -1 on a timeout, a broken pipe, or a line too long to hold. */
+static int read_line(void)
+{
+    DWORD cap = (DWORD)sizeof(g_reply);
+    DWORD total = 0;
+    DWORD start = GetTickCount();
+    for (;;) {
+        DWORD avail = 0;
+        if (!PeekNamedPipe(g_pipe, NULL, 0, NULL, &avail, NULL)) return -1;
+        if (avail > 0) {
+            DWORD room = cap - total - 1;
+            DWORD want = avail < room ? avail : room;
+            DWORD got = 0;
+            if (want == 0) return -1;
+            if (!ReadFile(g_pipe, g_reply + total, want, &got, NULL)) return -1;
+            total += got;
+            g_reply[total] = 0;
+            if (has_newline(g_reply, total)) return (int)total;
+        } else {
+            if (GetTickCount() - start > AGENT_TIMEOUT_MS) return -1;
+            Sleep(20);
+        }
+    }
+}
+
+/* Asks the agent about a dialog. Returns how many paths it chose, or -1 if
+   it could not be reached or did not answer, which means the caller must
+   show the real dialog. An empty result is a cancel, not a failure. The
+   caller holds g_lock. */
+static int ask(const char *kind, BOOL multiple, BOOL folders, wchar_t out[][MAX_PATH_LEN])
+{
+    if (!connect_agent()) {
+        dbg("connect failed err=", (long)GetLastError());
+        return -1;
+    }
+    dbg("connected", 0);
+
+    /* Built by hand rather than with the CRT, so the hook needs no runtime
+       of its own inside someone else's process. Every part but the pid is a
+       fixed string, and the buffer is far larger than they can fill. */
+    char request[128];
+    const char *head = "{\"pid\":";
+    const char *mid = ",\"kind\":\"";
+    const char *tail1 = "\",\"multiple\":";
+    const char *tail2 = ",\"folders\":";
+    const char *yes = "true";
+    const char *no = "false";
+    const char *end = "}\n";
+    size_t n = 0;
+
+    /* The pid, digits from the end backwards, so no formatting needed. */
+    char num[12];
+    unsigned long pid = (unsigned long)GetCurrentProcessId();
+    int numlen = 0;
+    do {
+        num[numlen++] = (char)('0' + (pid % 10));
+        pid /= 10;
+    } while (pid && numlen < (int)sizeof(num));
+    char digits[12];
+    for (int i = 0; i < numlen; i++) digits[i] = num[numlen - 1 - i];
+    digits[numlen] = 0;
+
+    const char *parts[] = {head, digits, mid, kind, tail1, multiple ? yes : no, tail2,
+                           folders ? yes : no, end};
+    for (int i = 0; i < (int)(sizeof(parts) / sizeof(parts[0])); i++) {
+        const char *s = parts[i];
+        while (*s && n + 1 < sizeof(request)) request[n++] = *s++;
+    }
+    request[n] = 0;
+
+    DWORD written = 0;
+    if (!WriteFile(g_pipe, request, (DWORD)n, &written, NULL)) {
+        disconnect();
+        return -1;
+    }
+    if (read_line() < 0) {
+        /* Hung up rather than kept: a reply arriving late would otherwise
+           be read as the answer to the next dialog. The next dialog
+           reconnects. */
+        disconnect();
+        return -1;
+    }
+    return parse_paths(g_reply, out);
+}
+
+/* --------------------------------------------------- the modern dialog */
+
+/* A shell file dialog's patched vtable, and what the hook keeps about the
+ * dialog beside it.
+ *
+ * The table is first, so the object's own lpVtbl leads straight back here:
+ * the hooks are called with the shell's object as `this`, as every method
+ * is, and find their state through it. Methods the hook leaves alone are
+ * the shell's own entries, copied, so they run exactly as before.
+ *
+ * Each kind of dialog has its own table length: an open dialog's adds
+ * GetResults and GetSelectedItems to IFileDialog's, and a save dialog's adds
+ * five others. The table is copied at the length of the interface it was
+ * read through, so no slot past the shell's own is ever read. */
+typedef struct DialogHook {
+    union {
+        IFileDialogVtbl base;
+        IFileOpenDialogVtbl open;
+        IFileSaveDialogVtbl save;
+    } vtbl;
+    const IFileDialogVtbl *orig; /* the shell's own table */
+    int is_save;
+    /* Set by Show once the agent has answered, read by the GetResult that
+       follows. Cleared each time Show is called. */
+    int npaths;
+    wchar_t (*paths)[MAX_PATH_LEN];
+} DialogHook;
+
+static DialogHook *hook_of(IFileDialog *d)
+{
+    return (DialogHook *)d->lpVtbl;
+}
+
+static void forget_answer(DialogHook *h)
+{
+    if (h->paths) HeapFree(GetProcessHeap(), 0, h->paths);
+    h->paths = NULL;
+    h->npaths = 0;
+}
+
+/* An ID list for a path. A real one where the path exists, and a simple
+   one where it does not yet, which is what a save dialog's answer usually
+   is: ILCreateFromPathW fails on a file that is not there. */
+static PIDLIST_ABSOLUTE id_list_of(const wchar_t *path)
+{
+    PIDLIST_ABSOLUTE id = ILCreateFromPathW(path);
+    return id ? id : SHSimpleIDListFromPath(path);
+}
+
+static ULONG STDMETHODCALLTYPE hook_Release(IFileDialog *d)
+{
+    DialogHook *h = hook_of(d);
+    ULONG n = h->orig->Release(d);
+    /* The object is gone, and nothing will look at this table again. A
+       last release made through one of the object's other interfaces never
+       comes here, which leaks this small block, nothing worse. */
+    if (n == 0) {
+        forget_answer(h);
+        HeapFree(GetProcessHeap(), 0, h);
+    }
+    return n;
+}
+
+static HRESULT STDMETHODCALLTYPE hook_Show(IFileDialog *d, HWND owner)
+{
+    DialogHook *h = hook_of(d);
+    FILEOPENDIALOGOPTIONS opts = 0;
+    int n;
+
+    dbg("show save=", h->is_save);
+    /* A dialog shown again starts over, so a real dialog shown this time
+       never hands back what the agent chose last time. */
+    forget_answer(h);
+    /* GetOptions before answering: an open dialog set for folders says so
+       only here. */
+    h->orig->GetOptions(d, &opts);
+
+    EnterCriticalSection(&g_lock);
+    n = ask(h->is_save ? "save" : "open", (opts & FOS_ALLOWMULTISELECT) ? TRUE : FALSE,
+            (opts & FOS_PICKFOLDERS) ? TRUE : FALSE, g_picks);
+    if (n > 0) {
+        size_t size = sizeof(g_picks[0]) * (size_t)n;
+        h->paths = (wchar_t(*)[MAX_PATH_LEN])HeapAlloc(GetProcessHeap(), 0, size);
+        if (h->paths) {
+            copy_bytes(h->paths, g_picks, size);
+            h->npaths = n;
+        } else {
+            n = -1;
+        }
+    }
+    LeaveCriticalSection(&g_lock);
+
+    if (n < 0) {
+        /* No agent, or no answer: the app gets its own dialog. */
+        return h->orig->Show(d, owner);
+    }
+    if (n == 0) {
+        /* Cancelled, and reported exactly as the shell reports a cancel. */
+        return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+    }
+    /* S_OK without having shown anything: the shell takes that as the
+       dialog closed, and the app asks for its result as usual. */
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE hook_GetResult(IFileDialog *d, IShellItem **out)
+{
+    DialogHook *h = hook_of(d);
+    if (h->npaths < 1) return h->orig->GetResult(d, out);
+
+    PIDLIST_ABSOLUTE id = id_list_of(h->paths[0]);
+    if (!id) return E_FAIL;
+    HRESULT hr = SHCreateItemFromIDList(id, &IID_IShellItem, (void **)out);
+    CoTaskMemFree(id);
+    return hr;
+}
+
+static HRESULT STDMETHODCALLTYPE hook_GetResults(IFileOpenDialog *d, IShellItemArray **out)
+{
+    DialogHook *h = hook_of((IFileDialog *)d);
+    if (h->npaths < 1)
+        return ((const IFileOpenDialogVtbl *)h->orig)->GetResults(d, out);
+
+    /* PIDLIST_ABSOLUTE, not ITEMIDLIST *: MSVC marks it __unaligned. */
+    PIDLIST_ABSOLUTE *ids =
+        (PIDLIST_ABSOLUTE *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
+                                      sizeof(PIDLIST_ABSOLUTE) * h->npaths);
+    if (!ids) return E_OUTOFMEMORY;
+    HRESULT hr = E_FAIL;
+    int made = 0;
+    for (int i = 0; i < h->npaths; i++) {
+        ids[made] = id_list_of(h->paths[i]);
+        if (ids[made]) made++;
+    }
+    if (made > 0)
+        hr = SHCreateShellItemArrayFromIDLists((UINT)made, (PCIDLIST_ABSOLUTE_ARRAY)ids, out);
+    for (int i = 0; i < made; i++) CoTaskMemFree(ids[i]);
+    HeapFree(GetProcessHeap(), 0, ids);
+    return hr;
+}
+
+/* Takes over a dialog the shell just made, through the interface pointer
+   that carries its full table: copies the table, points the methods that
+   matter at ours, and points the object at the copy. */
+static void patch_dialog(IFileDialog *d, int is_save)
+{
+    if (d->lpVtbl->Show == hook_Show) return; /* already ours */
+    DialogHook *h =
+        (DialogHook *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(DialogHook));
+    if (!h) return;
+
+    h->orig = d->lpVtbl;
+    h->is_save = is_save;
+    copy_bytes(&h->vtbl, d->lpVtbl,
+               is_save ? sizeof(IFileSaveDialogVtbl) : sizeof(IFileOpenDialogVtbl));
+    h->vtbl.base.Release = hook_Release;
+    h->vtbl.base.Show = hook_Show;
+    h->vtbl.base.GetResult = hook_GetResult;
+    if (!is_save) h->vtbl.open.GetResults = hook_GetResults;
+    d->lpVtbl = &h->vtbl.base;
+}
+
+/* ------------------------------------------------ the older functions */
+
+/* Fills the caller's buffer for GetOpenFileNameW and GetSaveFileNameW the
+   way the shell does: one full path, or, for an Explorer-style multiple
+   selection, the folder and then each name, each null-terminated and the
+   whole ending on an extra null. Also the offsets apps read the name and
+   extension through. FALSE for anything it cannot produce exactly, which
+   shows the real dialog. */
+static BOOL fill_legacy(OPENFILENAMEW *ofn, wchar_t picks[][MAX_PATH_LEN], int n)
+{
+    wchar_t *buf = ofn->lpstrFile;
+    DWORD cap = ofn->nMaxFile;
+    if (!buf || cap == 0) return FALSE;
+
+    if (n == 1) {
+        const wchar_t *path = picks[0];
+        size_t len = wlen(path);
+        size_t name = name_offset(path);
+        if (len + 1 > cap || len > 0xffff) return FALSE;
+
+        /* Past the last dot in the name; the terminating null if there is
+           none; zero if the name ends in one. */
+        size_t ext = len;
+        for (size_t i = len; i > name; i--) {
+            if (path[i - 1] == L'.') {
+                ext = i == len ? 0 : i;
+                break;
+            }
+        }
+        copy_bytes(buf, path, (len + 1) * sizeof(wchar_t));
+        ofn->nFileOffset = (WORD)name;
+        ofn->nFileExtension = (WORD)ext;
+        if (ofn->lpstrFileTitle && ofn->nMaxFileTitle > len - name)
+            copy_bytes(ofn->lpstrFileTitle, path + name, (len - name + 1) * sizeof(wchar_t));
+        return TRUE;
+    }
+
+    /* Several only where several were asked for, and only in the Explorer
+       format: the old one separates names with spaces. */
+    if (!(ofn->Flags & OFN_ALLOWMULTISELECT) || !(ofn->Flags & OFN_EXPLORER)) return FALSE;
+
+    /* One folder holds them all, or the format cannot say where each is. */
+    const wchar_t *first = picks[0];
+    size_t name = name_offset(first);
+    if (!name) return FALSE;
+    for (int i = 1; i < n; i++) {
+        if (name_offset(picks[i]) != name) return FALSE;
+        for (size_t k = 0; k < name; k++)
+            if (picks[i][k] != first[k]) return FALSE;
