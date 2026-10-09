@@ -428,3 +428,125 @@ impl Wda {
 
     pub fn post(&self, path: &str, body: Value) -> Result<Value> {
         self.request("POST", path, Some(&body))
+    }
+
+    /// The session-scoped path, starting a session when there is none (or
+    /// another client's session replaced ours).
+    fn session_path(&mut self, path: &str) -> Result<String> {
+        if self.session.is_none() {
+            let v = self.post(
+                "/session",
+                json!({ "capabilities": { "alwaysMatch": { "shouldWaitForQuiescence": false } } }),
+            )?;
+            let id = v
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .context("WebDriverAgent started no session")?;
+            self.session = Some(id.to_string());
+        }
+        Ok(format!("/session/{}{path}", self.session.as_ref().unwrap()))
+    }
+
+    /// A call within the session, retried once on a fresh session.
+    pub fn call(&mut self, path: &str, body: Option<Value>) -> Result<Value> {
+        for attempt in 0..2 {
+            let full = self.session_path(path)?;
+            let result = match &body {
+                Some(b) => self.post(&full, b.clone()),
+                None => self.get(&full),
+            };
+            match result {
+                Err(e)
+                    if attempt == 0
+                        && e.downcast_ref::<WdaError>()
+                            .is_some_and(|w| w.kind == "invalid session id") =>
+                {
+                    self.session = None;
+                }
+                other => return other,
+            }
+        }
+        unreachable!()
+    }
+
+    pub fn end_session(&mut self) {
+        if let Some(id) = self.session.take() {
+            let _ = self.request("DELETE", &format!("/session/{id}"), None);
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct WdaError {
+    pub kind: String,
+    pub message: String,
+}
+
+impl std::fmt::Display for WdaError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.message.is_empty() {
+            write!(f, "WebDriverAgent: {}", self.kind)
+        } else {
+            write!(f, "WebDriverAgent: {}: {}", self.kind, self.message)
+        }
+    }
+}
+
+impl std::error::Error for WdaError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PROFILE: &str = "<plist><dict><key>ExpirationDate</key>\n\t<date>2027-09-13T17:06:05Z</date>\n<key>ProvisionedDevices</key>\n<array>\n\t<string>00008110-001A655A2E13601E</string>\n</array></dict></plist>";
+
+    #[test]
+    fn profiles_go_stale() {
+        let t = |s| parse_iso8601(s).unwrap();
+        assert_eq!(
+            t("1970-01-02T00:00:01Z"),
+            std::time::UNIX_EPOCH + Duration::from_secs(86401)
+        );
+        // 2027-09-13T17:06:05Z is 1820855165 seconds after the epoch.
+        assert_eq!(
+            t("2027-09-13T17:06:05Z"),
+            std::time::UNIX_EPOCH + Duration::from_secs(1_820_855_165)
+        );
+        let before = t("2026-10-09T00:00:00Z");
+        assert_eq!(
+            profile_problem(PROFILE, "00008110-001A655A2E13601E", before),
+            None
+        );
+        assert!(
+            profile_problem(PROFILE, "00008030-000000000000002E", before)
+                .unwrap()
+                .contains("doesn't include")
+        );
+        let after = t("2027-09-13T16:30:00Z");
+        assert!(profile_problem(PROFILE, "00008110-001A655A2E13601E", after)
+            .unwrap()
+            .contains("expired"));
+        let everyone = PROFILE.replace(
+            "<key>ProvisionedDevices</key>",
+            "<key>ProvisionsAllDevices</key><true/><key>x</key>",
+        );
+        assert_eq!(profile_problem(&everyone, "any", before), None);
+    }
+
+    #[test]
+    fn team_from_subject() {
+        assert_eq!(
+            organizational_unit(
+                "subject=UID=X, CN=Apple Development: A (Y), OU=CS54L4CF2Z, O=A, C=GB"
+            )
+            .as_deref(),
+            Some("CS54L4CF2Z")
+        );
+        assert_eq!(
+            organizational_unit("subject= /UID=X/CN=Apple Development/OU=ABCDE12345/O=A")
+                .as_deref(),
+            Some("ABCDE12345")
+        );
+        assert_eq!(organizational_unit("subject=CN=x"), None);
+    }
+}
