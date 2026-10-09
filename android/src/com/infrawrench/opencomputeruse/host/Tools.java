@@ -453,3 +453,369 @@ final class Tools {
         JSONObject out = new JSONObject();
         out.put("session_id", s.id);
         out.put("session", info(s));
+        out.put("windows", windows(s));
+        return new Output(Json.pretty(out), null);
+    }
+
+    // ------------------------------------------------------------ actions
+
+    private static final String OWN_SCREEN = "OpenComputerUse's own screen manages this phone's "
+            + "device keys, so only someone holding the phone may use it";
+
+    /** The phone's buttons, which may leave OpenComputerUse's screen. */
+    private static boolean onlyButtons(String keys) {
+        for (String k : keys.trim().split("\\s+")) {
+            switch (k.toLowerCase(Locale.ROOT).replace('-', '_')) {
+                case "home": case "home_button": case "homescreen": case "home_screen":
+                case "back": case "escape": case "esc": case "recents": case "app_switch":
+                case "appswitch": case "overview": case "notifications": case "power":
+                case "lock": case "volume_up": case "volumeup": case "volume_down":
+                case "volumedown":
+                    continue;
+                default:
+                    return false;
+            }
+        }
+        return true;
+    }
+
+    private static Output action(Context ctx, Client c, String name, JSONObject args)
+            throws Exception {
+        Session s = session(c, args);
+        boolean leaving = name.equals("wait")
+                || (name.equals("press_key") && onlyButtons(optStr(args, "keys") == null
+                        ? "" : optStr(args, "keys")));
+        if (!leaving && Screen.ownAppInFront()) {
+            throw new ToolError(OWN_SCREEN + "; press home or back to leave it");
+        }
+        boolean shot = flag(args, "screenshot", true);
+        boolean wantTree = flag(args, "ui_tree", false);
+        switch (name) {
+            case "click": {
+                String element = optStr(args, "element");
+                String button = optStr(args, "button");
+                long count = optLong(args, "count", 1);
+                if (button != null && !button.equals("left") && !button.equals("right")
+                        && !button.equals("middle")) {
+                    throw new ToolError("unknown button \"" + button + "\"");
+                }
+                if (element != null) {
+                    if (count != 1) {
+                        throw new ToolError("element clicks are single left or right clicks; use x/y for others");
+                    }
+                    if ("middle".equals(button)) {
+                        throw new ToolError("element clicks are single left or right clicks; use x/y for others");
+                    }
+                    elementAction(s, element, "right".equals(button) ? "showmenu" : null);
+                } else {
+                    double x = num(args, "x");
+                    double y = num(args, "y");
+                    if ("middle".equals(button)) {
+                        throw new ToolError("touch screens have no middle button");
+                    }
+                    if ("right".equals(button)) {
+                        Screen.longPress(x, y);
+                    } else {
+                        long n = Math.max(1, Math.min(3, count));
+                        for (int i = 0; i < n; i++) {
+                            if (i > 0) {
+                                Screen.sleep(80);
+                            }
+                            Screen.tap(x, y);
+                        }
+                    }
+                }
+                break;
+            }
+            case "move_mouse":
+                num(args, "x");
+                num(args, "y");
+                throw new ToolError("touch screens have no pointer to hover with; click or drag instead");
+            case "drag":
+                Screen.swipe(num(args, "from_x"), num(args, "from_y"), num(args, "to_x"),
+                        num(args, "to_y"), 600);
+                break;
+            case "scroll": {
+                double x = num(args, "x");
+                double y = num(args, "y");
+                double dx = args.optDouble("dx", 0);
+                double dy = args.optDouble("dy", 0);
+                if (Double.isNaN(dx)) {
+                    dx = 0;
+                }
+                if (Double.isNaN(dy)) {
+                    dy = 0;
+                }
+                Screen.Metrics m = Screen.metrics();
+                // Content moves the opposite way to the finger.
+                double tx = Math.max(1, Math.min(m.widthPt() - 1, x - dx));
+                double ty = Math.max(1, Math.min(m.heightPt() - 1, y - dy));
+                Screen.swipe(x, y, tx, ty, 350);
+                break;
+            }
+            case "type_text":
+                typeText(str(args, "text"));
+                break;
+            case "press_key":
+                pressKeys(ctx, str(args, "keys"));
+                break;
+            case "set_value": {
+                Tree.Element e = element(s, str(args, "element"));
+                String value = str(args, "value");
+                android.os.Bundle b = new android.os.Bundle();
+                b.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, value);
+                e.node.refresh();
+                if (!e.node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, b)) {
+                    // Focus it, clear it, and type.
+                    Screen.tap(e.cx(), e.cy());
+                    Screen.sleep(300);
+                    AccessibilityNodeInfo f = Screen.focusedField();
+                    if (f == null || !f.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, b)) {
+                        throw new ToolError("that element takes no text");
+                    }
+                }
+                break;
+            }
+            case "element_action": {
+                String element = str(args, "element");
+                String a = optStr(args, "action");
+                elementAction(s, element, a);
+                break;
+            }
+            case "wait":
+                Screen.sleep(Math.min(60_000, Math.max(0, optLong(args, "ms", 1000))));
+                break;
+            default:
+                throw new ToolError("unknown tool \"" + name + "\"");
+        }
+        if ((shot || wantTree) && !"wait".equals(name)) {
+            Screen.sleep(350);
+        }
+        // Looking is best effort: the action happened either way.
+        Screen.Shot picture = null;
+        if (shot) {
+            try {
+                picture = Screen.screenshot();
+            } catch (ToolError ignored) {
+            }
+        }
+        StringBuilder out = new StringBuilder("Done: " + name + ".");
+        if (picture != null) {
+            out.append(String.format(Locale.ROOT, " Screenshot of window 0 (%dx%d).",
+                    picture.width, picture.height));
+        }
+        if (wantTree) {
+            try {
+                String t = tree(s, 25, 1500);
+                out.append("\nAccessibility tree:\n").append(t);
+            } catch (ToolError ignored) {
+            }
+        }
+        return new Output(out.toString(), picture);
+    }
+
+    private static Tree.Element element(Session s, String id) throws ToolError {
+        String t = id.trim();
+        if (t.startsWith("e")) {
+            try {
+                int n = Integer.parseInt(t.substring(1));
+                if (n > 0 && n < s.elements.size()) {
+                    return s.elements.get(n);
+                }
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        throw new ToolError("no element " + id + " in the last tree; read the tree again (get_ui_tree)");
+    }
+
+    private static void elementAction(Session s, String id, String action) throws ToolError {
+        Tree.Element e = element(s, id);
+        String a = action == null ? "press" : action.toLowerCase(Locale.ROOT);
+        int nodeAction;
+        switch (a) {
+            case "press": case "click": case "tap": case "pick": case "confirm":
+                nodeAction = AccessibilityNodeInfo.ACTION_CLICK;
+                break;
+            case "longpress": case "long_press": case "showmenu":
+                nodeAction = AccessibilityNodeInfo.ACTION_LONG_CLICK;
+                break;
+            case "focus":
+                nodeAction = AccessibilityNodeInfo.ACTION_FOCUS;
+                break;
+            case "scrollforward": case "scroll_forward": case "increment":
+                nodeAction = AccessibilityNodeInfo.ACTION_SCROLL_FORWARD;
+                break;
+            case "scrollbackward": case "scroll_backward": case "decrement":
+                nodeAction = AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD;
+                break;
+            case "expand":
+                nodeAction = AccessibilityNodeInfo.ACTION_EXPAND;
+                break;
+            case "collapse":
+                nodeAction = AccessibilityNodeInfo.ACTION_COLLAPSE;
+                break;
+            case "select":
+                nodeAction = AccessibilityNodeInfo.ACTION_SELECT;
+                break;
+            case "dismiss": case "cancel":
+                nodeAction = AccessibilityNodeInfo.ACTION_DISMISS;
+                break;
+            default:
+                throw new ToolError("unknown action \"" + a + "\"; Android elements take press, "
+                        + "longpress, focus, scrollforward, scrollbackward, expand, collapse, "
+                        + "select, dismiss");
+        }
+        boolean live = e.node != null && e.node.refresh();
+        // A press or long press touches the element where it shows: some
+        // views (Compose, custom ones) accept the accessibility click and do
+        // nothing. The phone's screen is in front anyway.
+        if (live && (nodeAction == AccessibilityNodeInfo.ACTION_CLICK
+                || nodeAction == AccessibilityNodeInfo.ACTION_LONG_CLICK)) {
+            double[] spot = visibleCentre(e.node);
+            if (spot != null) {
+                if (nodeAction == AccessibilityNodeInfo.ACTION_CLICK) {
+                    Screen.tap(spot[0], spot[1]);
+                } else {
+                    Screen.longPress(spot[0], spot[1]);
+                }
+                return;
+            }
+        }
+        boolean done = false;
+        if (live) {
+            done = e.node.performAction(nodeAction);
+            if (!done && nodeAction == AccessibilityNodeInfo.ACTION_FOCUS) {
+                done = e.node.performAction(AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS)
+                        && e.node.performAction(AccessibilityNodeInfo.ACTION_CLICK);
+            }
+        }
+        if (done) {
+            return;
+        }
+        // When the node refused (or is gone), touch it.
+        switch (nodeAction) {
+            case AccessibilityNodeInfo.ACTION_CLICK:
+            case AccessibilityNodeInfo.ACTION_FOCUS:
+            case AccessibilityNodeInfo.ACTION_SELECT:
+                Screen.tap(e.cx(), e.cy());
+                return;
+            case AccessibilityNodeInfo.ACTION_LONG_CLICK:
+                Screen.longPress(e.cx(), e.cy());
+                return;
+            case AccessibilityNodeInfo.ACTION_SCROLL_FORWARD:
+                Screen.swipe(e.cx(), e.y + e.height * 0.75, e.cx(), e.y + e.height * 0.25, 400);
+                return;
+            case AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD:
+                Screen.swipe(e.cx(), e.y + e.height * 0.25, e.cx(), e.y + e.height * 0.75, 400);
+                return;
+            default:
+                throw new ToolError("the element refused \"" + a + "\"");
+        }
+    }
+
+    /** The centre of the part of a node on screen, in points, or null. */
+    private static double[] visibleCentre(AccessibilityNodeInfo n) throws ToolError {
+        if (!n.isVisibleToUser()) {
+            return null;
+        }
+        android.graphics.Rect r = new android.graphics.Rect();
+        n.getBoundsInScreen(r);
+        Screen.Metrics m = Screen.metrics();
+        if (!r.intersect(0, 0, m.widthPx, m.heightPx) || r.isEmpty()) {
+            return null;
+        }
+        return new double[] {r.exactCenterX() / m.scale, r.exactCenterY() / m.scale};
+    }
+
+    private static void typeText(String text) throws ToolError {
+        String[] lines = text.split("\n", -1);
+        for (int i = 0; i < lines.length; i++) {
+            if (i > 0) {
+                Screen.imeEnter();
+            }
+            if (!lines[i].isEmpty()) {
+                Screen.insert(lines[i]);
+            }
+        }
+    }
+
+    private static void pressKeys(Context ctx, String keys) throws ToolError {
+        String[] parts = keys.trim().split("\\s+");
+        if (keys.trim().isEmpty()) {
+            throw new ToolError("no keys given");
+        }
+        HostAccessibilityService svc = Screen.service();
+        for (String part : parts) {
+            String k = part.toLowerCase(Locale.ROOT).replace('-', '_');
+            switch (k) {
+                case "home": case "home_button": case "homescreen": case "home_screen":
+                    global(svc, android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_HOME);
+                    break;
+                case "back": case "escape": case "esc":
+                    global(svc, android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK);
+                    break;
+                case "recents": case "app_switch": case "appswitch": case "overview":
+                    global(svc, android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_RECENTS);
+                    break;
+                case "notifications":
+                    global(svc, android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_NOTIFICATIONS);
+                    break;
+                case "power": case "lock":
+                    global(svc, android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_LOCK_SCREEN);
+                    break;
+                case "volume_up": case "volumeup":
+                case "volume_down": case "volumedown": {
+                    AudioManager am = svc.getSystemService(AudioManager.class);
+                    am.adjustStreamVolume(AudioManager.STREAM_MUSIC,
+                            k.contains("up") ? AudioManager.ADJUST_RAISE : AudioManager.ADJUST_LOWER,
+                            AudioManager.FLAG_SHOW_UI);
+                    break;
+                }
+                case "enter": case "return": case "ret":
+                    Screen.imeEnter();
+                    break;
+                case "backspace": case "back_space":
+                    Screen.delete(false);
+                    break;
+                case "delete": case "del": case "forwarddelete":
+                    Screen.delete(true);
+                    break;
+                case "space": case "spacebar":
+                    Screen.insert(" ");
+                    break;
+                case "left": case "arrowleft": case "leftarrow":
+                    Screen.moveCaret(-1);
+                    break;
+                case "right": case "arrowright": case "rightarrow":
+                    Screen.moveCaret(1);
+                    break;
+                default:
+                    if (part.contains("+") && part.length() > 1) {
+                        String[] chord = part.split("\\+");
+                        if (chord.length == 2 && chord[0].equalsIgnoreCase("shift")
+                                && chord[1].length() == 1) {
+                            Screen.insert(chord[1].toUpperCase(Locale.ROOT));
+                            break;
+                        }
+                        throw new ToolError("\"" + part + "\": the phone takes no keyboard shortcuts; "
+                                + "use the app's buttons or element_action");
+                    }
+                    if (part.codePointCount(0, part.length()) == 1) {
+                        Screen.insert(part);
+                        break;
+                    }
+                    throw new ToolError("unknown key \"" + part + "\"; the phone takes home, back, "
+                            + "recents, notifications, power, volume_up, volume_down, and in a text "
+                            + "field enter, backspace, delete, space, left, right or one character");
+            }
+        }
+    }
+
+    private static void global(HostAccessibilityService svc, int action) throws ToolError {
+        if (!svc.performGlobalAction(action)) {
+            throw new ToolError("Android refused the button");
+        }
+        // Home, back and recents animate; let them land before looking.
+        Screen.sleep(450);
+    }
+}
