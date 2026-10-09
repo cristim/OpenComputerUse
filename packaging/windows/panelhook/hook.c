@@ -657,3 +657,187 @@ static BOOL fill_legacy(OPENFILENAMEW *ofn, wchar_t picks[][MAX_PATH_LEN], int n
         if (name_offset(picks[i]) != name) return FALSE;
         for (size_t k = 0; k < name; k++)
             if (picks[i][k] != first[k]) return FALSE;
+    }
+
+    /* The folder without its trailing separator, except a drive's root,
+       which the shell writes as "C:\". */
+    size_t dir_len = name - 1;
+    if (dir_len == 2 && first[1] == L':') dir_len = 3;
+
+    size_t need = dir_len + 1;
+    for (int i = 0; i < n; i++) need += wlen(picks[i] + name) + 1;
+    if (need + 1 > cap || dir_len + 1 > 0xffff) return FALSE;
+
+    wchar_t *p = buf;
+    copy_bytes(p, first, dir_len * sizeof(wchar_t));
+    p += dir_len;
+    *p++ = 0;
+    for (int i = 0; i < n; i++) {
+        size_t len = wlen(picks[i] + name) + 1;
+        copy_bytes(p, picks[i] + name, len * sizeof(wchar_t));
+        p += len;
+    }
+    *p = 0; /* the extra null the multi-select format ends on */
+    ofn->nFileOffset = (WORD)(dir_len + 1);
+    ofn->nFileExtension = 0;
+    return TRUE;
+}
+
+static BOOL legacy_dialog(OPENFILENAMEW *ofn, BOOL save)
+{
+    int n = -1;
+    BOOL filled = FALSE;
+    if (ofn) {
+        EnterCriticalSection(&g_lock);
+        n = ask(save ? "save" : "open",
+                (!save && (ofn->Flags & OFN_ALLOWMULTISELECT)) ? TRUE : FALSE, FALSE, g_picks);
+        if (n > 0) filled = fill_legacy(ofn, g_picks, n);
+        LeaveCriticalSection(&g_lock);
+    }
+    if (n == 0) return FALSE; /* cancelled */
+    if (!filled) return save ? GetSaveFileNameW(ofn) : GetOpenFileNameW(ofn);
+    ofn->nFilterIndex = 1;
+    return TRUE;
+}
+
+static BOOL WINAPI hook_GetOpenFileNameW(OPENFILENAMEW *ofn)
+{
+    return legacy_dialog(ofn, FALSE);
+}
+
+static BOOL WINAPI hook_GetSaveFileNameW(OPENFILENAMEW *ofn)
+{
+    return legacy_dialog(ofn, TRUE);
+}
+
+/* ------------------------------------------------------------- CoCreate */
+
+/* CoCreateInstance here is the hook's own import, which nothing patches, so
+   it is always the real one. */
+static HRESULT WINAPI hook_CoCreateInstance(REFCLSID rclsid, LPUNKNOWN pUnk, DWORD dwClsContext,
+                                            REFIID riid, LPVOID ppv)
+{
+    HRESULT hr = CoCreateInstance(rclsid, pUnk, dwClsContext, riid, (void **)ppv);
+    if (FAILED(hr) || !ppv || !*(void **)ppv) return hr;
+
+    int is_save;
+    if (same_guid(rclsid, &CLSID_FileOpenDialog))
+        is_save = 0;
+    else if (same_guid(rclsid, &CLSID_FileSaveDialog))
+        is_save = 1;
+    else
+        return hr; /* some other COM object entirely */
+
+    /* The pointer the app was handed is the one it calls Show through, so
+       that is the vtable to patch. The dialog interfaces are one inheritance
+       chain over a single vtable, so this pointer carries IFileDialog's
+       methods whichever of them `riid` named; the CLSID, not the pointer,
+       says how long the table is. Patching a pointer fetched through a fresh
+       QueryInterface would miss, since COM may hand that back as a different
+       one. */
+    dbg("cocreate matched save=", is_save);
+    patch_dialog((IFileDialog *)*(void **)ppv, is_save);
+    return hr;
+}
+
+/* ---------------------------------------------------- import patching */
+
+/* Writes one import table slot. The loader makes the table read-only once
+   it has filled it, so it is made writable for the write and put back. */
+static void write_slot(void **slot, void *value)
+{
+    MEMORY_BASIC_INFORMATION mbi;
+    if (!VirtualQuery(slot, &mbi, sizeof(mbi))) return;
+    /* Keep execute where the page had it: other code may share the page. */
+    DWORD exec = PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    DWORD writable = (mbi.Protect & exec) ? PAGE_EXECUTE_READWRITE : PAGE_READWRITE;
+    DWORD old;
+    if (!VirtualProtect(slot, sizeof(*slot), writable, &old)) return;
+    InterlockedExchangePointer(slot, value);
+    VirtualProtect(slot, sizeof(*slot), old, &old);
+}
+
+/* Replaces one entry in a module's import table. The shell's dialogs are
+   reached through imports, so this is where a call the app makes directly
+   can be caught. Delay-loaded imports are not covered: an app that reaches
+   for a dialog through one gets its own dialog, which is the fail-open
+   outcome everywhere else here. */
+static int patch_imports(HMODULE mod, const char *module, const char *name, void *replacement)
+{
+    if (!mod) return 0;
+    PIMAGE_DOS_HEADER dos = (PIMAGE_DOS_HEADER)mod;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return 0;
+    PIMAGE_NT_HEADERS nt = (PIMAGE_NT_HEADERS)((BYTE *)mod + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return 0;
+
+    IMAGE_DATA_DIRECTORY dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (!dir.VirtualAddress) return 0;
+    PIMAGE_IMPORT_DESCRIPTOR imports =
+        (PIMAGE_IMPORT_DESCRIPTOR)((BYTE *)mod + dir.VirtualAddress);
+
+    for (PIMAGE_IMPORT_DESCRIPTOR d = imports; d->Name; d++) {
+        const char *dll_name = (const char *)((BYTE *)mod + d->Name);
+        if (!same_str_nocase(dll_name, module)) continue;
+        if (!d->FirstThunk) continue;
+
+        /* Names come from the lookup table (the original first thunk); the
+           loader overwrites the first thunk with addresses, so it is no use
+           for names. Where there is no lookup table, the first thunk still
+           held names until the loader bound it, so it is the one source
+           left: read names there and patch there too. */
+        DWORD names_rva = d->OriginalFirstThunk ? d->OriginalFirstThunk : d->FirstThunk;
+        PIMAGE_THUNK_DATA lookup = (PIMAGE_THUNK_DATA)((BYTE *)mod + names_rva);
+        PIMAGE_THUNK_DATA patch = (PIMAGE_THUNK_DATA)((BYTE *)mod + d->FirstThunk);
+        for (; lookup->u1.AddressOfData; lookup++, patch++) {
+            /* Ordinals have no name to match against. */
+            if (IMAGE_SNAP_BY_ORDINAL(lookup->u1.Ordinal)) continue;
+            PIMAGE_IMPORT_BY_NAME n =
+                (PIMAGE_IMPORT_BY_NAME)((BYTE *)mod + lookup->u1.AddressOfData);
+            if (!same_str((const char *)n->Name, name)) continue;
+            write_slot((void **)&patch->u1.Function, replacement);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* ------------------------------------------------------------- entry */
+
+/* The DLLs an exe can import CoCreateInstance from: ole32 classically,
+   combase or the API set on newer SDKs. */
+static const char *const com_modules[] = {
+    "ole32.dll",
+    "combase.dll",
+    "api-ms-win-core-com-l1-1-0.dll",
+    "api-ms-win-core-com-l1-1-1.dll",
+};
+
+/* Runs under the loader lock, so it only reads the environment and patches
+   memory: no other library is loaded and nothing is waited on. The pipe is
+   connected on the first dialog. */
+BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID reserved)
+{
+    (void)self;
+    (void)reserved;
+    if (reason != DLL_PROCESS_ATTACH) return TRUE;
+
+    /* Off before anything the app starts can inherit it. */
+    DWORD cap = (DWORD)(sizeof(g_pipe_name) / sizeof(g_pipe_name[0]));
+    DWORD got = GetEnvironmentVariableW(L"OCU_PANEL_PIPE", g_pipe_name, cap);
+    SetEnvironmentVariableW(L"OCU_PANEL_PIPE", NULL);
+    if (!got || got >= cap) return TRUE; /* not ours to do anything with */
+
+    InitializeCriticalSection(&g_lock);
+    dbg("dllmain pipe-name-len", (long)got);
+
+    HMODULE exe = GetModuleHandleW(NULL);
+    int co = 0;
+    for (size_t i = 0; i < sizeof(com_modules) / sizeof(com_modules[0]); i++)
+        co += patch_imports(exe, com_modules[i], "CoCreateInstance", (void *)hook_CoCreateInstance);
+    int open = patch_imports(exe, "comdlg32.dll", "GetOpenFileNameW", (void *)hook_GetOpenFileNameW);
+    int save = patch_imports(exe, "comdlg32.dll", "GetSaveFileNameW", (void *)hook_GetSaveFileNameW);
+    dbg("dllmain patched cocreate=", co);
+    dbg("dllmain patched legacy-open=", open);
+    dbg("dllmain patched legacy-save=", save);
+    return TRUE;
+}
