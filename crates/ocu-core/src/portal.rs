@@ -427,3 +427,403 @@ async fn handle_from_app(
     msg: Message,
 ) {
     // Owned up front, so the borrow of `msg` ends before it is forwarded.
+    let (ty, interface, member, path, caller) = {
+        let hdr = msg.header();
+        (
+            hdr.message_type(),
+            hdr.interface().map(|i| i.to_string()),
+            hdr.member().map(|m| m.to_string()),
+            hdr.path().map(|p| p.to_string()),
+            hdr.sender().map(|s| s.to_string()),
+        )
+    };
+    if ty != Type::MethodCall {
+        return;
+    }
+
+    let answered = match (path.as_deref(), interface.as_deref(), member.as_deref()) {
+        (Some(DESKTOP_PATH), Some(FILE_CHOOSER), Some(m)) => {
+            answer_chooser(&buses.private, portal, &msg, caller.as_deref(), m).await
+        }
+        (Some(DESKTOP_PATH), Some(PROPERTIES), Some(m @ ("Get" | "GetAll"))) => {
+            answer_properties(&buses.private, &msg, m).await
+        }
+        (Some(p), Some(REQUEST), Some("Close")) => {
+            portal.forget(p);
+            reply(&buses.private, &msg, &()).await
+        }
+        _ => false,
+    };
+    if !answered {
+        forward(buses, forwarded, msg).await;
+    }
+}
+
+/// Handles one FileChooser call, or returns `false` for a member we do not
+/// know, which is then forwarded like anything else.
+async fn answer_chooser(
+    private: &Connection,
+    portal: &Arc<Portal>,
+    msg: &Message,
+    caller: Option<&str>,
+    member: &str,
+) -> bool {
+    let options = chooser_options(msg);
+    let (save, multiple, folders, names) = match member {
+        "OpenFile" => (
+            false,
+            flag(&options, "multiple"),
+            flag(&options, "directory"),
+            vec![],
+        ),
+        "SaveFile" => (true, false, false, vec![]),
+        "SaveFiles" => (true, false, true, file_names(&options)),
+        _ => return false,
+    };
+    let handle = string(&options, "handle_token");
+    let token = portal.next_token(caller, handle);
+    let superseded = portal.record(caller, token.clone(), save, multiple, folders, names);
+    for old in superseded {
+        if let Ok(signal) = response_signal(
+            &old.request.token,
+            old.caller.as_deref(),
+            response::CANCELLED,
+            &[],
+        ) {
+            let _ = private.send(&signal).await;
+        }
+    }
+    match ObjectPath::try_from(token.as_str()) {
+        Ok(path) => reply(private, msg, &path).await,
+        Err(e) => {
+            reply_error(
+                private,
+                msg,
+                "org.freedesktop.DBus.Error.Failed",
+                &e.to_string(),
+            )
+            .await;
+            true
+        }
+    }
+}
+
+/// Forwards a call to the real bus verbatim and remembers it, so its reply
+/// can be sent back to the app.
+async fn forward(buses: &Buses, forwarded: &mut HashMap<NonZeroU32, Message>, msg: Message) {
+    let Some(upstream) = &buses.upstream else {
+        return reply_error(
+            &buses.private,
+            &msg,
+            "org.freedesktop.DBus.Error.ServiceUnknown",
+            "this session has no bus to forward to",
+        )
+        .await;
+    };
+    // The bridge copies bytes, not file descriptors, so a call that passes one
+    // is refused rather than forwarded without it.
+    if !msg.data().fds().is_empty() {
+        return reply_error(
+            &buses.private,
+            &msg,
+            "org.freedesktop.DBus.Error.NotSupported",
+            "this call passes a file descriptor, which the portal bridge does not forward",
+        )
+        .await;
+    }
+    let call = match build_like(&msg, Forwarded::Call) {
+        Ok(call) => call,
+        Err(e) => {
+            return reply_error(
+                &buses.private,
+                &msg,
+                "org.freedesktop.DBus.Error.Failed",
+                &format!("the call could not be forwarded: {e}"),
+            )
+            .await;
+        }
+    };
+    // The serial is fixed once the message is built; it keys the reply back.
+    let serial = call.primary_header().serial_num();
+    let wants_reply = !msg
+        .primary_header()
+        .flags()
+        .contains(zbus::message::Flags::NoReplyExpected);
+    match upstream.send(&call).await {
+        Ok(()) if wants_reply => {
+            forwarded.insert(serial, msg);
+        }
+        Ok(()) => {}
+        Err(e) => {
+            reply_error(
+                &buses.private,
+                &msg,
+                "org.freedesktop.DBus.Error.NoReply",
+                &format!("the real bus did not take the call: {e}"),
+            )
+            .await;
+        }
+    }
+}
+
+/// A reply or signal from the real bus, sent on to the app: a reply to a
+/// forwarded call, or a signal we subscribed to.
+async fn relay_from_real(
+    private: &Connection,
+    forwarded: &mut HashMap<NonZeroU32, Message>,
+    msg: Message,
+) {
+    let hdr = msg.header();
+    match hdr.message_type() {
+        Type::MethodReturn | Type::Error => {
+            let Some(serial) = hdr.reply_serial() else {
+                return;
+            };
+            let Some(call) = forwarded.remove(&serial) else {
+                return;
+            };
+            if msg.data().fds().is_empty() {
+                let _ = relay_reply(private, &call, &msg).await;
+            } else {
+                reply_error(
+                    private,
+                    &call,
+                    "org.freedesktop.DBus.Error.NotSupported",
+                    "the reply carries a file descriptor, which the portal bridge does not forward",
+                )
+                .await;
+            }
+        }
+        Type::Signal if msg.data().fds().is_empty() => {
+            if let Ok(signal) = build_like(&msg, Forwarded::Signal) {
+                let _ = private.send(&signal).await;
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Which kind of message [`build_like`] copies into.
+enum Forwarded {
+    Call,
+    Signal,
+}
+
+/// Rebuilds a call or signal with the same path, interface, member and body
+/// bytes, addressed to the same destination, for sending on the other bus.
+fn build_like(msg: &Message, kind: Forwarded) -> Result<Message> {
+    let hdr = msg.header();
+    let path = hdr.path().ok_or_else(|| anyhow!("no object path"))?.clone();
+    let member = hdr.member().ok_or_else(|| anyhow!("no member"))?.clone();
+    let body = msg.body();
+    let signature = body.signature().to_string();
+    let bytes = body.data().bytes();
+
+    let mut builder = match kind {
+        Forwarded::Call => {
+            let mut b = Message::method_call(&path, &member)?;
+            if let Some(dest) = hdr.destination() {
+                b = b.destination(dest.to_owned())?;
+            }
+            if msg
+                .primary_header()
+                .flags()
+                .contains(zbus::message::Flags::NoReplyExpected)
+            {
+                b = b.with_flags(zbus::message::Flags::NoReplyExpected)?;
+            }
+            b
+        }
+        Forwarded::Signal => {
+            let interface = hdr.interface().ok_or_else(|| anyhow!("no interface"))?;
+            Message::signal(&path, interface, &member)?
+        }
+    };
+    if let Some(interface) = hdr.interface() {
+        builder = builder.interface(interface.to_owned())?;
+    }
+    // Safe: the bytes and signature are a body zbus itself serialized, and the
+    // fd-carrying case is turned away before this is reached.
+    Ok(unsafe { builder.build_raw_body(bytes, signature.as_str(), Vec::new())? })
+}
+
+/// Sends the real bus's reply on to the app it belongs to, body bytes and all.
+async fn relay_reply(private: &Connection, call: &Message, reply: &Message) -> Result<()> {
+    let call_hdr = call.header();
+    let reply_hdr = reply.header();
+    let body = reply.body();
+    let signature = body.signature().to_string();
+    let bytes = body.data().bytes();
+    let built = match reply_hdr.message_type() {
+        Type::Error => {
+            let name = reply_hdr
+                .error_name()
+                .ok_or_else(|| anyhow!("an error with no name"))?;
+            Message::error(&call_hdr, name.to_owned())?
+        }
+        _ => Message::method_return(&call_hdr)?,
+    };
+    // Safe: see `build_like`; the fd case is turned away before this.
+    let built = unsafe { built.build_raw_body(bytes, signature.as_str(), Vec::new())? };
+    private.send(&built).await?;
+    Ok(())
+}
+
+/// Sends `body` back to the caller of `call` as a method return.
+async fn reply<B>(conn: &Connection, call: &Message, body: &B) -> bool
+where
+    B: serde::Serialize + zbus::zvariant::DynamicType,
+{
+    let sent = async {
+        let built = Message::method_return(&call.header())?.build(body)?;
+        conn.send(&built).await
+    }
+    .await;
+    if let Err(e) = sent {
+        log::warn!("answering the app: {e}");
+    }
+    true
+}
+
+async fn reply_error(conn: &Connection, call: &Message, name: &str, message: &str) {
+    let sent = async {
+        let built = Message::error(&call.header(), name)?.build(&(message,))?;
+        conn.send(&built).await
+    }
+    .await;
+    if let Err(e) = sent {
+        log::warn!("answering the app with an error: {e}");
+    }
+}
+
+/// Answers `Properties.Get`/`GetAll` for the FileChooser interface, whose one
+/// property is `version`. A request about any other interface is left to be
+/// forwarded (`false`), so the real portal's properties still reach the app.
+async fn answer_properties(private: &Connection, msg: &Message, member: &str) -> bool {
+    // The interface the properties are asked about is the first argument of
+    // both Get and GetAll.
+    let interface = msg
+        .body()
+        .deserialize::<(String,)>()
+        .map(|(interface,)| interface);
+    if interface.as_deref() != Ok(FILE_CHOOSER) {
+        return false;
+    }
+    if member == "GetAll" {
+        let all = HashMap::from([("version", Value::from(VERSION))]);
+        return reply(private, msg, &(all,)).await;
+    }
+    match msg.body().deserialize::<(String, String)>() {
+        Ok((_, property)) if property == "version" => {
+            reply(private, msg, &(Value::from(VERSION),)).await
+        }
+        Ok((_, property)) => {
+            reply_error(
+                private,
+                msg,
+                "org.freedesktop.DBus.Error.UnknownProperty",
+                &format!("the file chooser has no {property}"),
+            )
+            .await;
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// A FileChooser call's options dictionary.
+fn chooser_options(msg: &Message) -> HashMap<String, OwnedValue> {
+    msg.body()
+        .deserialize::<(String, String, HashMap<String, OwnedValue>)>()
+        .map(|(_, _, options)| options)
+        .unwrap_or_default()
+}
+
+/// A boolean option, absent meaning no.
+fn flag(options: &HashMap<String, OwnedValue>, key: &str) -> bool {
+    options
+        .get(key)
+        .and_then(|v| v.downcast_ref::<bool>().ok())
+        .unwrap_or(false)
+}
+
+fn string<'a>(options: &'a HashMap<String, OwnedValue>, key: &str) -> Option<&'a str> {
+    options.get(key).and_then(|v| v.downcast_ref::<&str>().ok())
+}
+
+/// `SaveFiles`'s `files`: NUL-terminated byte strings, kept as bare names so
+/// none can climb out of the chosen folder.
+fn file_names(options: &HashMap<String, OwnedValue>) -> Vec<PathBuf> {
+    let Some(files) = options
+        .get("files")
+        .and_then(|v| v.try_clone().ok())
+        .and_then(|v| Vec::<Vec<u8>>::try_from(v).ok())
+    else {
+        return vec![];
+    };
+    files
+        .into_iter()
+        .filter_map(|mut f| {
+            if f.last() == Some(&0) {
+                f.pop();
+            }
+            let name = PathBuf::from(String::from_utf8(f).ok()?);
+            Some(PathBuf::from(name.file_name()?))
+        })
+        .collect()
+}
+
+// ------------------------------------------------------------- the bus
+
+/// A private session bus, ended when this is dropped. Answering
+/// `org.freedesktop.portal.Desktop` here cannot touch anything the user is
+/// running.
+pub struct Bus {
+    child: std::process::Child,
+    address: String,
+    dir: PathBuf,
+}
+
+impl Bus {
+    /// Starts `dbus-daemon` on a socket in a directory only this user can
+    /// enter, and waits for it to listen.
+    pub fn start() -> Result<Arc<Self>> {
+        use std::io::BufRead as _;
+        use std::process::{Command, Stdio};
+
+        let dir = private_dir()?;
+        let config = dir.join("bus.config");
+        let started = std::fs::write(&config, bus_config(&dir))
+            .map_err(anyhow::Error::from)
+            .and_then(|()| {
+                Command::new("dbus-daemon")
+                    .arg("--config-file")
+                    .arg(&config)
+                    .arg("--nofork")
+                    .arg("--print-address")
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .map_err(|e| anyhow!("starting dbus-daemon: {e}"))
+            });
+        let mut child = match started {
+            Ok(child) => child,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&dir);
+                return Err(e);
+            }
+        };
+        let bus = |child, address| Bus {
+            child,
+            address,
+            dir: dir.clone(),
+        };
+
+        // The address is the first line, printed once the bus is listening.
+        let mut address = String::new();
+        if let Some(out) = child.stdout.take() {
+            let _ = std::io::BufReader::new(out).read_line(&mut address);
+        }
+        let address = address.trim().to_string();
+        if address.is_empty() {
+            drop(bus(child, address));
