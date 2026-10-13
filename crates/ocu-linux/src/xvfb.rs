@@ -578,3 +578,152 @@ impl Session for LinuxSession {
                     self.move_to(
                         &w,
                         from_x + (to_x - from_x) * t,
+                        from_y + (to_y - from_y) * t,
+                    )?;
+                }
+                self.button(x_button(*button), false)?;
+                for &m in mod_codes.iter().rev() {
+                    self.key(m, false)?;
+                }
+                self.conn.flush()?;
+            }
+            Action::Scroll { x, y, dx, dy } => {
+                self.move_to(&w, *x, *y)?;
+                wheel(&self.conn, self.root, *dx, *dy)?;
+            }
+            Action::TypeText { text } => {
+                focus(&self.conn, &w)?;
+                type_text(&self.conn, self.root, &self.keymap, text)?;
+            }
+            Action::PressKey { keys } => {
+                focus(&self.conn, &w)?;
+                for chord in parse_chords(keys)? {
+                    press_chord(&self.conn, self.root, &self.keymap, &chord)?;
+                    sleep(Duration::from_millis(20));
+                }
+            }
+            Action::ElementAction { .. }
+            | Action::ClickElement { .. }
+            | Action::SetValue { .. }
+            | Action::Focus { .. }
+            | Action::Wait { .. }
+            | Action::ChooseFile { .. } => {
+                unreachable!()
+            }
+        }
+        Ok(())
+    }
+
+    fn notice(&mut self) -> Option<String> {
+        crate::portal_notice(&self.portal)
+    }
+
+    fn is_alive(&mut self) -> bool {
+        matches!(self.app.try_wait(), Ok(None))
+    }
+
+    fn close(&mut self) {
+        if std::mem::replace(&mut self.closed, true) {
+            return;
+        }
+        self.alive.store(false, Ordering::Relaxed);
+        crate::end_app(&mut self.app);
+        // The display and the bus go when the session is dropped.
+    }
+
+    fn viewer(&mut self) -> Option<Arc<dyn Viewer>> {
+        if self.viewer.is_none() {
+            // A connection of its own, so watching never waits on the
+            // session's lock.
+            match connect(self.display.number, &self.cookie) {
+                Ok((conn, root)) => {
+                    self.viewer = Some(Arc::new(XView {
+                        conn,
+                        root,
+                        keymap: self.keymap.clone(),
+                        alive: self.alive.clone(),
+                    }))
+                }
+                Err(e) => log::warn!("no live view of {}: {e:#}", self.name),
+            }
+        }
+        self.viewer.clone().map(|v| v as Arc<dyn Viewer>)
+    }
+}
+
+impl Drop for LinuxSession {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// A person's view into an X session, on its own connection.
+struct XView {
+    conn: RustConnection,
+    root: Window,
+    keymap: SharedKeymap,
+    alive: Arc<AtomicBool>,
+}
+
+impl XView {
+    fn window(&self, window: Option<u64>) -> Result<WindowInfo> {
+        pick_window(&list(&self.conn, self.root)?, window).cloned()
+    }
+}
+
+impl Viewer for XView {
+    fn windows(&self) -> Result<Vec<WindowInfo>> {
+        list(&self.conn, self.root)
+    }
+
+    fn frame(&self, window: Option<u64>) -> Result<Frame> {
+        let w = self.window(window)?;
+        let (width, height, data) = grab(&self.conn, self.root, &w)?;
+        Ok(Frame {
+            window_id: w.id,
+            width,
+            height,
+            stride: data.len() / height.max(1) as usize,
+            data,
+            order: Order::Bgra,
+        })
+    }
+
+    fn input(&self, window: Option<u64>, input: &ViewInput) -> Result<()> {
+        let (conn, root) = (&self.conn, self.root);
+        let w = self.window(window)?;
+        match input {
+            ViewInput::Move { x, y } => move_to(conn, root, &w, *x, *y)?,
+            ViewInput::Button {
+                x,
+                y,
+                button: b,
+                down,
+            } => {
+                move_to(conn, root, &w, *x, *y)?;
+                if *down {
+                    focus(conn, &w)?;
+                }
+                button(conn, root, x_button(*b), *down)?;
+            }
+            ViewInput::Wheel { x, y, dx, dy } => {
+                move_to(conn, root, &w, *x, *y)?;
+                wheel(conn, root, *dx, *dy)?;
+            }
+            ViewInput::Key { code, down } => {
+                let Some(k) = ocu_core::keys::dom_code(code) else {
+                    bail!("unknown key code \"{code}\"");
+                };
+                let (code, _) = self.keymap.lock().unwrap().code_for(conn, k.keysym)?;
+                key(conn, root, code, *down)?;
+            }
+            ViewInput::Text { text } => type_text(conn, root, &self.keymap, text)?,
+        }
+        conn.flush()?;
+        Ok(())
+    }
+
+    fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Relaxed)
+    }
+}
