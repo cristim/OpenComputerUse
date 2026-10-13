@@ -237,24 +237,8 @@ mod platform {
         }
     }
 
-                    self.press_chord(&chord)?;
-                    sleep(Duration::from_millis(20));
-                }
-            }
-            Action::ElementAction { .. }
-            | Action::ClickElement { .. }
-            | Action::SetValue { .. }
-            | Action::Focus { .. }
-            | Action::Wait { .. }
-            | Action::ChooseFile { .. } => {
-                unreachable!()
-            }
-        }
-        Ok(())
-    }
-
-    fn notice(&mut self) -> Option<String> {
-        let waiting = self.portal.as_ref()?.1.waiting()?;
+    pub(crate) fn portal_notice(portal: &Portal) -> Option<String> {
+        let waiting = portal.as_ref()?.1.waiting()?;
         Some(format!(
             "The app is asking for {} through the file chooser portal (nothing is shown): answer \
              it with choose_file, giving the {}, or no paths to cancel.",
@@ -274,28 +258,26 @@ mod platform {
         ))
     }
 
-    fn is_alive(&mut self) -> bool {
-        matches!(self.app.try_wait(), Ok(None))
-    }
-
-    fn close(&mut self) {
-        if std::mem::replace(&mut self.closed, true) {
-            return;
-        }
-        let pgid = self.app.id() as i32;
+    /// Ends a session's app: its whole process group, politely and then not.
+    pub(crate) fn end_app(app: &mut std::process::Child) {
+        let pgid = app.id() as i32;
         unsafe { libc::kill(-pgid, libc::SIGTERM) };
         let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline && matches!(self.app.try_wait(), Ok(None)) {
+        while Instant::now() < deadline && matches!(app.try_wait(), Ok(None)) {
             sleep(Duration::from_millis(50));
         }
         unsafe { libc::kill(-pgid, libc::SIGKILL) };
-        let _ = self.app.wait();
-        // The display and the bus go when the session is dropped.
+        let _ = app.wait();
+    }
+
+    /// The app's name for the session list: its executable's file name.
+    pub(crate) fn app_name(app: &str) -> String {
+        std::path::Path::new(app)
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default()
     }
 }
 
-impl Drop for LinuxSession {
-    fn drop(&mut self) {
-        self.close();
-    }
-}
+#[cfg(target_os = "linux")]
+pub(crate) use platform::*;
