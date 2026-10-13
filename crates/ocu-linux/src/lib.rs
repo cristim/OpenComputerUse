@@ -16,292 +16,178 @@ mod wayland;
 mod xvfb;
 
 #[cfg(target_os = "linux")]
+pub use platform::LinuxPlatform;
 
-use anyhow::{anyhow, bail, Context as _, Result};
-use x11rb::connection::Connection as _;
-use x11rb::protocol::xproto::{
-    self, AtomEnum, ConnectionExt as _, ImageFormat, InputFocus, MapState, Window,
-};
-use x11rb::protocol::xtest::ConnectionExt as _;
-use x11rb::rust_connection::{DefaultStream, RustConnection};
+#[cfg(target_os = "linux")]
+mod platform {
+    use std::io::Read as _;
+    use std::os::unix::process::CommandExt as _;
+    use std::path::PathBuf;
+    use std::process::Command;
+    use std::sync::Arc;
+    use std::thread::sleep;
+    use std::time::{Duration, Instant};
 
-use ocu_core::image::{encode_png, Order};
-use ocu_core::keys::{parse_chord, parse_chords, Chord, Key, Modifiers, NamedKey};
-use ocu_core::{
-    pick_window, Action, Description, LaunchSpec, MouseButton, Platform, Rect, Screenshot, Session,
-    Size, WindowInfo,
-};
+    use anyhow::{anyhow, bail, Result};
 
-pub struct LinuxPlatform {
-    xvfb: Option<PathBuf>,
-    /// Whether sessions get a private bus with a file chooser portal. Asked
-    /// at each launch, so a changed setting applies to the next app.
-    portal: fn() -> bool,
-}
+    use ocu_core::{LaunchSpec, LinuxDisplay, Platform, Session};
 
-impl LinuxPlatform {
-    pub fn new() -> Self {
-        Self::with_portal(|| false)
+    pub struct LinuxPlatform {
+        xvfb: Option<PathBuf>,
+        /// Whether sessions get a private bus with a file chooser portal.
+        /// Asked at each launch, so a changed setting applies to the next app.
+        portal: fn() -> bool,
+        /// The display a session gets when it doesn't ask for one.
+        display: fn() -> LinuxDisplay,
     }
 
-    /// A platform whose sessions answer file choosers through a portal
-    /// whenever `portal` says so.
-    pub fn with_portal(portal: fn() -> bool) -> Self {
-        Self {
-            xvfb: find_xvfb(),
-            portal,
+    impl LinuxPlatform {
+        pub fn new() -> Self {
+            Self::with_portal(|| false)
         }
-    }
-}
 
-impl Default for LinuxPlatform {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-fn find_xvfb() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("OCU_XVFB") {
-        return Some(PathBuf::from(p));
-    }
-    let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
-    let mut candidates = vec![
-        exe_dir.join("Xvfb"),
-        exe_dir.join("../lib/opencomputeruse/Xvfb"),
-    ];
-    if let Some(path) = std::env::var_os("PATH") {
-        candidates.extend(std::env::split_paths(&path).map(|d| d.join("Xvfb")));
-    }
-    candidates.into_iter().find(|p| p.is_file())
-}
-
-impl Platform for LinuxPlatform {
-    fn name(&self) -> &'static str {
-        "linux-xvfb"
-    }
-
-    fn permissions(&self) -> Vec<ocu_core::Permission> {
-        vec![
-            ocu_core::Permission {
-                name: "Xvfb".into(),
-                granted: self.xvfb.is_some(),
-                help: "Sessions run on a private virtual X display. Install Xvfb (Debian/Ubuntu: apt install xvfb; Fedora: dnf install xorg-x11-server-Xvfb) or set OCU_XVFB.".into(),
-                optional: false,
-            },
-            ocu_core::Permission {
-                name: "File chooser portal".into(),
-                granted: (self.portal)(),
-                help: "Answers apps' open and save dialogs without showing them. Each app runs on \
-                       a private session bus whose file chooser is the agent; everything else is \
-                       forwarded to the user's own bus, so the keyring and notifications still work. \
-                       Turn on with linux_file_portal in the config or OCU_LINUX_FILE_PORTAL=1."
-                    .into(),
-                optional: true,
-            },
-        ]
-    }
-
-    fn launch(&self, spec: &LaunchSpec) -> Result<Box<dyn Session>> {
-        if spec.active_window {
-            bail!("each Linux session has its own virtual display, with no window in front to attach to; start the app instead");
+        /// A platform whose sessions answer file choosers through a portal
+        /// whenever `portal` says so, on X11 unless they ask otherwise.
+        pub fn with_portal(portal: fn() -> bool) -> Self {
+            Self::with_settings(portal, LinuxDisplay::default)
         }
-        let xvfb = self.xvfb.as_ref().ok_or_else(|| {
-            anyhow!(
-                "Xvfb is not installed; install it (apt install xvfb) or set OCU_XVFB to its path"
-            )
-        })?;
-        Ok(Box::new(LinuxSession::start(xvfb, spec, (self.portal)())?))
-    }
-}
 
-/// Dies with the process that started it, even on SIGKILL.
-fn die_with_parent(cmd: &mut Command) {
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
-            // The parent may already be gone by the time the flag is set.
-            if libc::getppid() == 1 {
-                libc::_exit(1);
+        /// A platform whose sessions answer file choosers through a portal
+        /// whenever `portal` says so, on `display` unless they ask otherwise.
+        pub fn with_settings(portal: fn() -> bool, display: fn() -> LinuxDisplay) -> Self {
+            Self {
+                xvfb: find_xvfb(),
+                portal,
+                display,
             }
-            Ok(())
-        });
+        }
     }
-}
 
-fn random_bytes(n: usize) -> Result<Vec<u8>> {
-    let mut buf = vec![0u8; n];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut buf)?;
-    Ok(buf)
-}
-
-/// An Xauthority file with one cookie for any display, so only processes
-/// given the file can connect to the session's server.
-fn write_xauthority(path: &Path, cookie: &[u8]) -> Result<()> {
-    fn field(out: &mut Vec<u8>, data: &[u8]) {
-        out.extend_from_slice(&(data.len() as u16).to_be_bytes());
-        out.extend_from_slice(data);
+    impl Default for LinuxPlatform {
+        fn default() -> Self {
+            Self::new()
+        }
     }
-    let mut out = Vec::new();
-    out.extend_from_slice(&0xffffu16.to_be_bytes()); // FamilyWild
-    field(&mut out, b"");
-    field(&mut out, b""); // any display number
-    field(&mut out, b"MIT-MAGIC-COOKIE-1");
-    field(&mut out, cookie);
-    use std::os::unix::fs::OpenOptionsExt as _;
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)?;
-    std::io::Write::write_all(&mut f, &out)?;
-    Ok(())
-}
 
-struct Display {
-    number: u32,
-    server: Child,
-    dir: PathBuf,
-}
+    fn find_xvfb() -> Option<PathBuf> {
+        if let Some(p) = std::env::var_os("OCU_XVFB") {
+            return Some(PathBuf::from(p));
+        }
+        let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+        let mut candidates = vec![
+            exe_dir.join("Xvfb"),
+            exe_dir.join("../lib/opencomputeruse/Xvfb"),
+        ];
+        if let Some(path) = std::env::var_os("PATH") {
+            candidates.extend(std::env::split_paths(&path).map(|d| d.join("Xvfb")));
+        }
+        candidates.into_iter().find(|p| p.is_file())
+    }
 
-impl Display {
-    fn start(xvfb: &Path, size: Size) -> Result<(Self, Vec<u8>)> {
+    impl Platform for LinuxPlatform {
+        fn name(&self) -> &'static str {
+            "linux-xvfb"
+        }
+
+        fn permissions(&self) -> Vec<ocu_core::Permission> {
+            let wayland = (self.display)() == LinuxDisplay::Wayland;
+            vec![
+                ocu_core::Permission {
+                    name: "Xvfb".into(),
+                    granted: self.xvfb.is_some(),
+                    help: "X11 sessions run on a private virtual X display. Install Xvfb (Debian/Ubuntu: apt install xvfb; Fedora: dnf install xorg-x11-server-Xvfb) or set OCU_XVFB.".into(),
+                    // Wayland sessions need nothing installed.
+                    optional: wayland,
+                },
+                ocu_core::Permission {
+                    name: "File chooser portal".into(),
+                    granted: (self.portal)(),
+                    help: "Answers apps' open and save dialogs without showing them. Each app runs on \
+                           a private session bus whose file chooser is the agent; everything else is \
+                           forwarded to the user's own bus, so the keyring and notifications still work. \
+                           Turn on with linux_file_portal in the config or OCU_LINUX_FILE_PORTAL=1."
+                        .into(),
+                    optional: true,
+                },
+            ]
+        }
+
+        fn launch(&self, spec: &LaunchSpec) -> Result<Box<dyn Session>> {
+            if spec.active_window {
+                bail!("each Linux session has its own virtual display, with no window in front to attach to; start the app instead");
+            }
+            let portal = (self.portal)();
+            match spec.linux_display.unwrap_or_else(self.display) {
+                LinuxDisplay::Wayland => Ok(Box::new(crate::wayland::WaylandSession::start(
+                    spec, portal,
+                )?)),
+                LinuxDisplay::X11 => {
+                    let xvfb = self.xvfb.as_ref().ok_or_else(|| {
+                        anyhow!(
+                            "Xvfb is not installed; install it (apt install xvfb), set OCU_XVFB to its path, or use display \"wayland\""
+                        )
+                    })?;
+                    Ok(Box::new(crate::xvfb::LinuxSession::start(
+                        xvfb, spec, portal,
+                    )?))
+                }
+            }
+        }
+    }
+
+    /// Dies with the process that started it, even on SIGKILL.
+    pub(crate) fn die_with_parent(cmd: &mut Command) {
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                // The parent may already be gone by the time the flag is set.
+                if libc::getppid() == 1 {
+                    libc::_exit(1);
+                }
+                Ok(())
+            });
+        }
+    }
+
+    pub(crate) fn random_bytes(n: usize) -> Result<Vec<u8>> {
+        let mut buf = vec![0u8; n];
+        std::fs::File::open("/dev/urandom")?.read_exact(&mut buf)?;
+        Ok(buf)
+    }
+
+    pub(crate) fn hex(b: &[u8]) -> String {
+        b.iter().map(|x| format!("{x:02x}")).collect()
+    }
+
+    /// A private directory for a session's sockets and files, readable by
+    /// this user alone.
+    pub(crate) fn private_dir(kind: &str) -> Result<PathBuf> {
+        use std::os::unix::fs::DirBuilderExt as _;
         let dir = std::env::temp_dir().join(format!(
-            "ocu-{}-{}",
+            "ocu-{kind}{}-{}",
             std::process::id(),
             hex(&random_bytes(4)?)
         ));
-        std::fs::create_dir(&dir)?;
-        let cookie = random_bytes(16)?;
-        let auth = dir.join("Xauthority");
-        write_xauthority(&auth, &cookie)?;
-
-        // Xvfb picks a free display itself and writes its number to the fd.
-        let mut fds = [0; 2];
-        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-            bail!("pipe: {}", std::io::Error::last_os_error());
-        }
-        let (read_fd, write_fd) = (fds[0], fds[1]);
-        let mut cmd = Command::new(xvfb);
-        cmd.arg("-displayfd")
-            .arg(write_fd.to_string())
-            .arg("-screen")
-            .arg("0")
-            .arg(format!("{}x{}x24", size.width, size.height))
-            .args(["-nolisten", "tcp", "-noreset", "-auth"])
-            .arg(&auth)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        die_with_parent(&mut cmd);
-        let spawned = cmd.spawn();
-        unsafe { libc::close(write_fd) };
-        let mut server = match spawned {
-            Ok(c) => c,
-            Err(e) => {
-                unsafe { libc::close(read_fd) };
-                return Err(e).context("starting Xvfb");
-            }
-        };
-        let mut pipe = unsafe { std::fs::File::from_raw_fd(read_fd) };
-        let mut out = String::new();
-        // Xvfb closes the pipe once the number is written (or on failure).
-        let read = pipe.read_to_string(&mut out);
-        let number: u32 = match read.ok().and_then(|_| out.trim().parse().ok()) {
-            Some(n) => n,
-            None => {
-                let _ = server.kill();
-                bail!("Xvfb did not start (it reported \"{}\")", out.trim());
-            }
-        };
-        Ok((
-            Self {
-                number,
-                server,
-                dir,
-            },
-            cookie,
-        ))
+        std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        Ok(dir)
     }
 
-    fn name(&self) -> String {
-        format!(":{}", self.number)
+    pub(crate) type Portal = Option<(Arc<ocu_core::portal::Bus>, Arc<ocu_core::portal::Portal>)>;
+
+    /// A private session bus with the file chooser portal on it. The portal
+    /// forwards everything else to the user's bus, so the app keeps the
+    /// keyring, notifications and the rest.
+    pub(crate) fn start_portal() -> Portal {
+        let bus = ocu_core::portal::Bus::start()
+            .inspect_err(|e| log::warn!("no private session bus: {e}"))
+            .ok()?;
+        let upstream = std::env::var("DBUS_SESSION_BUS_ADDRESS").ok();
+        let portal = ocu_core::portal::Portal::start(bus.address(), upstream)
+            .inspect_err(|e| log::warn!("the file chooser portal is not answering: {e}"))
+            .ok()?;
+        Some((bus, portal))
     }
 
-    fn auth_file(&self) -> PathBuf {
-        self.dir.join("Xauthority")
-    }
-}
-
-impl Drop for Display {
-    fn drop(&mut self) {
-        let _ = self.server.kill();
-        let _ = self.server.wait();
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
-
-fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
-}
-
-fn connect(display: &Display, cookie: &[u8]) -> Result<(RustConnection, Window)> {
-    let path = format!("/tmp/.X11-unix/X{}", display.number);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let unix = loop {
-        match std::os::unix::net::UnixStream::connect(&path) {
-            Ok(s) => break s,
-            Err(_) if Instant::now() < deadline => sleep(Duration::from_millis(50)),
-            Err(e) => return Err(e).with_context(|| format!("connecting to {path}")),
-        }
-    };
-    let (stream, _) = DefaultStream::from_unix_stream(unix)?;
-    let conn = RustConnection::connect_to_stream_with_auth_info(
-        stream,
-        0,
-        b"MIT-MAGIC-COOKIE-1".to_vec(),
-        cookie.to_vec(),
-    )
-    .context("X handshake")?;
-    let root = conn.setup().roots[0].root;
-    conn.xtest_get_version(2, 2)?
-        .reply()
-        .context("the X server has no XTEST")?;
-    Ok((conn, root))
-}
-
-/// A private session bus with the file chooser portal on it. The portal
-/// forwards everything else to the user's bus, so the app keeps the keyring,
-/// notifications and the rest.
-fn start_portal() -> Option<(Arc<ocu_core::portal::Bus>, Arc<ocu_core::portal::Portal>)> {
-    let bus = ocu_core::portal::Bus::start()
-        .inspect_err(|e| log::warn!("no private session bus: {e}"))
-        .ok()?;
-    let upstream = std::env::var("DBUS_SESSION_BUS_ADDRESS").ok();
-    let portal = ocu_core::portal::Portal::start(bus.address(), upstream)
-        .inspect_err(|e| log::warn!("the file chooser portal is not answering: {e}"))
-        .ok()?;
-    Some((bus, portal))
-}
-
-pub struct LinuxSession {
-    app: Child,
-    name: String,
-    conn: RustConnection,
-    root: Window,
-    keymap: keys::Keymap,
-    /// The session's private bus and the file chooser portal on it. Dropping
-    /// the bus ends its dbus-daemon, and with it the portal's bridge.
-    portal: Option<(Arc<ocu_core::portal::Bus>, Arc<ocu_core::portal::Portal>)>,
-    // Dropped last: the display outlives the connection and the app.
-    display: Display,
-    closed: bool,
-}
-
-impl LinuxSession {
-    fn start(xvfb: &Path, spec: &LaunchSpec, portal: bool) -> Result<Self> {
-        let size = spec.display_size.unwrap_or(Size {
-            width: 1440,
-            height: 900,
         });
         let (display, cookie) = Display::start(xvfb, size)?;
         let (conn, root) = connect(&display, &cookie)?;
