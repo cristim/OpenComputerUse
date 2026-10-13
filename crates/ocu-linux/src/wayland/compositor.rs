@@ -746,3 +746,96 @@ impl SeatHandler for State {
 
     fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
         // The clipboard follows the keyboard.
+        let client = focused.and_then(|s| self.dh.get_client(s.id()).ok());
+        set_data_device_focus(&self.dh, seat, client);
+    }
+
+    fn cursor_image(&mut self, _seat: &Seat<Self>, _image: CursorImageStatus) {}
+}
+
+impl SelectionHandler for State {
+    type SelectionUserData = ();
+}
+
+impl DataDeviceHandler for State {
+    fn data_device_state(&self) -> &DataDeviceState {
+        &self.data_device
+    }
+}
+
+impl ClientDndGrabHandler for State {}
+impl ServerDndGrabHandler for State {}
+impl OutputHandler for State {}
+
+#[derive(Default)]
+pub(super) struct ClientState {
+    compositor_state: CompositorClientState,
+}
+
+impl ClientData for ClientState {
+    fn initialized(&self, _client_id: ClientId) {}
+    fn disconnected(&self, _client_id: ClientId, _reason: DisconnectReason) {}
+}
+
+delegate_compositor!(State);
+delegate_xdg_shell!(State);
+delegate_xdg_decoration!(State);
+delegate_shm!(State);
+delegate_seat!(State);
+delegate_data_device!(State);
+delegate_output!(State);
+delegate_viewporter!(State);
+
+/// The event loop's data: the display and everything hanging off it.
+pub(super) struct Compositor {
+    pub display: Display<State>,
+    pub state: State,
+    pub renderer: PixmanRenderer,
+    /// The US keymap as text, put back after typing through a remapped one.
+    pub base_keymap: String,
+    pub stop: bool,
+}
+
+impl Compositor {
+    pub fn new(size: Size<i32, Logical>, shared: Arc<Shared>) -> Result<Self> {
+        let display = Display::<State>::new().context("making the Wayland display")?;
+        let state = State::new(&display.handle(), size, shared)?;
+        let renderer = PixmanRenderer::new().map_err(|e| anyhow!("pixman: {e:?}"))?;
+        let base_keymap = {
+            use smithay::input::keyboard::xkb;
+            let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+            xkb::Keymap::new_from_names(&context, "", "", "us", "", None, xkb::COMPILE_NO_FLAGS)
+                .ok_or_else(|| anyhow!("no US keymap; is xkb-data (xkeyboard-config) installed?"))?
+                .get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1)
+        };
+        Ok(Self {
+            display,
+            state,
+            renderer,
+            base_keymap,
+            stop: false,
+        })
+    }
+
+    pub fn frame(&mut self, window: Option<u64>) -> Result<Frame> {
+        let w = self.state.window(window)?;
+        let region = self
+            .state
+            .space
+            .element_geometry(&w)
+            .ok_or_else(|| anyhow!("the window is not on screen"))?;
+        capture(&mut self.renderer, &self.state.space, region, meta(&w).id)
+    }
+
+    /// `x`, `y` in `window` as a point on the output.
+    pub fn point(
+        &self,
+        window: Option<u64>,
+        x: f64,
+        y: f64,
+    ) -> Result<(Window, Point<f64, Logical>)> {
+        let w = self.state.window(window)?;
+        let g = self.state.space.element_geometry(&w).unwrap_or_default();
+        Ok((w, (g.loc.x as f64 + x, g.loc.y as f64 + y).into()))
+    }
+}
