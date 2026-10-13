@@ -1,26 +1,21 @@
-//! The Linux backend. Every session gets a private X server (Xvfb) of its
-//! own and the app is started on it through `DISPLAY`, so nothing it does
-//! touches the user's desktop. Input goes in through XTEST and pictures
-//! come out of the server's framebuffer.
+//! The Linux backend. Every session gets a display server of its own, so
+//! nothing the app does touches the user's desktop: a private Xvfb driven
+//! through XTEST (`xvfb`), or a headless Wayland compositor running inside
+//! this process (`wayland`).
 //!
-//! Xvfb is looked for in `$OCU_XVFB`, next to this executable (a bundled
-//! copy), in `../lib/opencomputeruse/`, then on `PATH`.
-//!
-//! Everything started here dies with the MCP server: Xvfb and the app get
+//! Everything started here dies with the MCP server: displays and apps get
 //! `PR_SET_PDEATHSIG`, and an app that outlives its group loses its display.
-#![cfg(target_os = "linux")]
 
+mod launch;
+
+#[cfg(target_os = "linux")]
 mod keys;
+#[cfg(target_os = "linux")]
+mod wayland;
+#[cfg(target_os = "linux")]
+mod xvfb;
 
-use std::collections::BTreeMap;
-use std::io::Read as _;
-use std::os::fd::FromRawFd as _;
-use std::os::unix::process::CommandExt as _;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
-use std::thread::sleep;
-use std::time::{Duration, Instant};
+#[cfg(target_os = "linux")]
 
 use anyhow::{anyhow, bail, Context as _, Result};
 use x11rb::connection::Connection as _;
