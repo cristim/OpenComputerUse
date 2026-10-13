@@ -305,3 +305,223 @@ impl WaylandSession {
             None => Vec::new(),
         })
     }
+
+    fn press_keys(&self, window: Option<u64>, keys: &str) -> Result<()> {
+        for chord in parse_chords(keys)? {
+            let mut mods = chord.modifiers;
+            let key = match chord.key {
+                None => None,
+                Some(Key::Named(k)) => Some(named_evdev(k)),
+                Some(Key::Char(c)) => match us_key(c) {
+                    Some((code, shift)) => {
+                        mods.shift |= shift;
+                        Some(code)
+                    }
+                    // A character the keyboard lacks, on its own, is typed.
+                    None if mods == Modifiers::default() => {
+                        self.link.type_text(window, c.to_string())?;
+                        continue;
+                    }
+                    None => bail!("a US keyboard has no key for \"{c}\" to press with modifiers"),
+                },
+            };
+            let mods = modifier_evdev(mods);
+            self.link.with_focus(window, move |c| {
+                for &m in &mods {
+                    c.state.key(m, true);
+                }
+                if let Some(k) = key {
+                    c.state.tap(k);
+                }
+                for &m in mods.iter().rev() {
+                    c.state.key(m, false);
+                }
+                Ok(())
+            })?;
+            sleep(Duration::from_millis(20));
+        }
+        Ok(())
+    }
+}
+
+impl Session for WaylandSession {
+    fn describe(&self) -> Description {
+        let mut details = BTreeMap::new();
+        details.insert("display".into(), "wayland".into());
+        details.insert("wayland_display".into(), self.socket.display().to_string());
+        details.insert("files".into(), crate::portal_detail(&self.portal));
+        Description {
+            backend: Some("linux-wayland".into()),
+            app: self.name.clone(),
+            pid: Some(self.app.id()),
+            details,
+        }
+    }
+
+    fn windows(&mut self) -> Result<Vec<WindowInfo>> {
+        self.link.windows()
+    }
+
+    fn screenshot(&mut self, window: Option<u64>) -> Result<Screenshot> {
+        let f = self.link.call(move |c| c.frame(window))??;
+        Ok(Screenshot {
+            window_id: Some(f.window_id),
+            width: f.width,
+            height: f.height,
+            png: encode_png(f.width, f.height, f.stride, &f.data, f.order)?,
+        })
+    }
+
+    fn perform(&mut self, window: Option<u64>, action: &Action) -> Result<()> {
+        let link = &self.link;
+        match action {
+            Action::Wait { ms } => sleep(Duration::from_millis(*ms)),
+            Action::ElementAction { .. }
+            | Action::SetValue { .. }
+            | Action::Focus { .. }
+            | Action::ClickElement { .. } => {
+                bail!("element actions need the accessibility tree, which the Linux backend does not read yet; use coordinates")
+            }
+            Action::ChooseFile { paths } => return crate::choose_file(&self.portal, paths),
+            Action::Click {
+                x,
+                y,
+                button,
+                count,
+                modifiers,
+            } => {
+                let mods = Self::modifiers(modifiers)?;
+                link.pointer(window, *x, *y)?;
+                link.keys(mods.clone(), true)?;
+                for _ in 0..(*count).max(1) {
+                    link.button(*button, true)?;
+                    link.button(*button, false)?;
+                    sleep(Duration::from_millis(40));
+                }
+                link.keys(mods.into_iter().rev().collect(), false)?;
+            }
+            Action::MoveMouse { x, y } => link.pointer(window, *x, *y)?,
+            Action::Drag {
+                from_x,
+                from_y,
+                to_x,
+                to_y,
+                button,
+                modifiers,
+            } => {
+                let mods = Self::modifiers(modifiers)?;
+                link.pointer(window, *from_x, *from_y)?;
+                link.keys(mods.clone(), true)?;
+                link.button(*button, true)?;
+                for i in 1..=12 {
+                    let t = i as f64 / 12.0;
+                    sleep(Duration::from_millis(12));
+                    link.pointer(
+                        window,
+                        from_x + (to_x - from_x) * t,
+                        from_y + (to_y - from_y) * t,
+                    )?;
+                }
+                link.button(*button, false)?;
+                link.keys(mods.into_iter().rev().collect(), false)?;
+            }
+            Action::Scroll { x, y, dx, dy } => {
+                link.pointer(window, *x, *y)?;
+                let (dx, dy) = (*dx, *dy);
+                link.call(move |c| c.state.scroll(dx, dy))?;
+            }
+            Action::TypeText { text } => link.type_text(window, text.clone())?,
+            Action::PressKey { keys } => self.press_keys(window, keys)?,
+        }
+        Ok(())
+    }
+
+    fn notice(&mut self) -> Option<String> {
+        crate::portal_notice(&self.portal)
+    }
+
+    fn is_alive(&mut self) -> bool {
+        matches!(self.app.try_wait(), Ok(None)) && self.link.shared.alive.load(Ordering::Relaxed)
+    }
+
+    fn close(&mut self) {
+        if std::mem::replace(&mut self.closed, true) {
+            return;
+        }
+        crate::end_app(&mut self.app);
+        // A compositor that doesn't answer is left to die with the process
+        // rather than waited for.
+        if self.link.call(|c| c.stop = true).is_ok() {
+            if let Some(t) = self.thread.take() {
+                let _ = t.join();
+            }
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+
+    fn viewer(&mut self) -> Option<Arc<dyn Viewer>> {
+        Some(self.viewer.clone())
+    }
+}
+
+impl Drop for WaylandSession {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// A person's view into a Wayland session.
+struct WaylandView {
+    link: Link,
+}
+
+impl Viewer for WaylandView {
+    fn windows(&self) -> Result<Vec<WindowInfo>> {
+        self.link.windows()
+    }
+
+    fn frame(&self, window: Option<u64>) -> Result<Frame> {
+        self.link.call(move |c| c.frame(window))?
+    }
+
+    fn input(&self, window: Option<u64>, input: &ViewInput) -> Result<()> {
+        match input.clone() {
+            ViewInput::Move { x, y } => self.link.pointer(window, x, y),
+            ViewInput::Button { x, y, button, down } => {
+                self.link.pointer(window, x, y)?;
+                self.link.button(button, down)
+            }
+            ViewInput::Wheel { x, y, dx, dy } => {
+                self.link.pointer(window, x, y)?;
+                self.link.call(move |c| c.state.scroll(dx, dy))
+            }
+            ViewInput::Key { code, down } => {
+                let k = dom_code(&code).ok_or_else(|| anyhow!("unknown key code \"{code}\""))?;
+                self.link.with_focus(window, move |c| {
+                    c.state.key(k.evdev, down);
+                    Ok(())
+                })
+            }
+            ViewInput::Text { text } => self.link.type_text(window, text),
+        }
+    }
+
+    fn resize(&self, size: Size) -> Result<()> {
+        anyhow::ensure!(
+            (64..=8192).contains(&size.width) && (64..=8192).contains(&size.height),
+            "sizes run from 64 to 8192"
+        );
+        self.link.call(move |c| {
+            c.state
+                .set_output_size((size.width as i32, size.height as i32).into())
+        })
+    }
+
+    fn generation(&self) -> Option<u64> {
+        Some(self.link.shared.generation.load(Ordering::Relaxed))
+    }
+
+    fn is_alive(&self) -> bool {
+        self.link.shared.alive.load(Ordering::Relaxed)
+    }
+}
