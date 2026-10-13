@@ -339,3 +339,109 @@ mod tests {
         };
         assert_eq!(changed(None, &a), Some(whole));
         assert_eq!(changed(Some(&frame(4, 4, 0)), &a), Some(whole));
+    }
+
+    #[test]
+    fn frames_carry_their_header() {
+        let f = frame(10, 8, 200);
+        let region = Region {
+            x: 2,
+            y: 3,
+            width: 4,
+            height: 2,
+        };
+        let msg = encode(&f, region, Format::Png, 80).unwrap();
+        assert_eq!(&msg[..4], &[1, 2, 0, 0]);
+        assert_eq!(u32::from_le_bytes(msg[4..8].try_into().unwrap()), 7);
+        let u16s: Vec<u16> = msg[8..HEADER]
+            .chunks(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        assert_eq!(u16s, [2, 3, 4, 2, 10, 8]);
+        assert_eq!(&msg[HEADER..HEADER + 4], b"\x89PNG");
+        let key = encode(
+            &f,
+            Region {
+                x: 0,
+                y: 0,
+                width: 10,
+                height: 8,
+            },
+            Format::Jpeg,
+            80,
+        )
+        .unwrap();
+        assert_eq!(&key[..4], &[1, 1, 1, 0]);
+        assert_eq!(&key[HEADER..HEADER + 2], &[0xff, 0xd8]);
+    }
+
+    #[test]
+    fn messages_parse() {
+        let m: ClientMessage =
+            serde_json::from_str(r#"{"type":"pointer","action":"down","x":1,"y":2,"button":2}"#)
+                .unwrap();
+        let ClientMessage::Pointer {
+            action,
+            x,
+            y,
+            button,
+        } = m
+        else {
+            panic!()
+        };
+        assert_eq!(
+            pointer_input(action, x, y, button).unwrap(),
+            ViewInput::Button {
+                x: 1.0,
+                y: 2.0,
+                button: MouseButton::Right,
+                down: true
+            }
+        );
+        assert!(pointer_input(PointerAction::Down, 0.0, 0.0, 4).is_err());
+        let m: ClientMessage = serde_json::from_str(r#"{"type":"refresh"}"#).unwrap();
+        assert_eq!(m, ClientMessage::Refresh);
+        assert!(serde_json::from_str::<ClientMessage>(r#"{"type":"nope"}"#).is_err());
+    }
+
+    #[test]
+    fn printable_keys_type_and_shortcuts_press() {
+        let mut k = Keys::default();
+        let text = |t: &str| ViewInput::Text { text: t.into() };
+        let key = |c: &str, down| ViewInput::Key {
+            code: c.into(),
+            down,
+        };
+        assert_eq!(k.event(KeyAction::Down, "KeyQ", "a"), [text("a")]);
+        assert!(k.event(KeyAction::Up, "KeyQ", "a").is_empty());
+        // Shift stays down for a capital: the app sees the character.
+        assert_eq!(
+            k.event(KeyAction::Down, "ShiftLeft", "Shift"),
+            [key("ShiftLeft", true)]
+        );
+        assert_eq!(k.event(KeyAction::Down, "KeyA", "A"), [text("A")]);
+        k.event(KeyAction::Up, "KeyA", "A");
+        k.event(KeyAction::Up, "ShiftLeft", "Shift");
+        // A shortcut is the key in that place.
+        k.event(KeyAction::Down, "ControlLeft", "Control");
+        assert_eq!(k.event(KeyAction::Down, "KeyC", "c"), [key("KeyC", true)]);
+        assert_eq!(k.event(KeyAction::Up, "KeyC", "c"), [key("KeyC", false)]);
+        // AltGr: Control and AltRight held, the character typed without them.
+        k.event(KeyAction::Down, "AltRight", "AltGraph");
+        assert_eq!(
+            k.event(KeyAction::Down, "KeyE", "€"),
+            [
+                key("AltRight", false),
+                key("ControlLeft", false),
+                text("€"),
+                key("AltRight", true),
+                key("ControlLeft", true),
+            ]
+        );
+        assert_eq!(
+            k.event(KeyAction::Down, "Enter", "Enter"),
+            [key("Enter", true)]
+        );
+        assert_eq!(k.release_all().len(), 3);
+    }
+}
