@@ -633,3 +633,62 @@ fn handle(
             *last = None;
             Ok(())
         }
+        ClientMessage::Refresh => {
+            *last = None;
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn flags() {
+        let f = ViewFlags::parse(&args(&[
+            "mcp",
+            "--view-listen",
+            "0.0.0.0:7900",
+            "--view-token=abcdefghijklmnop",
+        ]))
+        .unwrap();
+        assert_eq!(f.listen.as_deref(), Some("0.0.0.0:7900"));
+        let (addr, token) = f.resolve(None).unwrap().unwrap();
+        assert_eq!(addr.port(), 7900);
+        assert_eq!(token, "abcdefghijklmnop");
+        assert!(ViewFlags::parse(&args(&["--view-listen"])).is_err());
+        let no_token = ViewFlags {
+            listen: Some("127.0.0.1:1".into()),
+            token: None,
+        };
+        assert!(no_token.resolve(None).is_err());
+        let fallback = ViewFlags {
+            listen: Some("127.0.0.1:1".into()),
+            token: None,
+        };
+        assert_eq!(
+            fallback
+                .resolve(Some("0123456789abcdef"))
+                .unwrap()
+                .unwrap()
+                .1,
+            "0123456789abcdef"
+        );
+        assert!(ViewFlags::default().resolve(None).unwrap().is_none());
+        assert!(check_token("short").is_err());
+        assert!(check_token("has spaces in it ok").is_err());
+    }
+
+    #[test]
+    fn tokens_compare() {
+        assert!(same("abc", "abc"));
+        assert!(!same("abc", "abd"));
+        assert!(!same("abc", "abcd"));
+        assert_eq!(percent_decode("a%2Bb+c%zz"), "a+b c%zz");
+    }
+}
