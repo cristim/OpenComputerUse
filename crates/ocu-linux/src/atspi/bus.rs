@@ -340,3 +340,318 @@ impl A11y {
                 };
                 then.push(Action::PressKey {
                     keys: "ctrl+a".into(),
+                });
+                then.push(Action::TypeText {
+                    text: value.clone(),
+                });
+                Ok(Some(Fallback {
+                    window: read.window,
+                    actions: then,
+                }))
+            }
+            _ => bail!("not an element action"),
+        }
+    }
+
+    /// Gives `element` keyboard focus, by clicking it when AT-SPI can't.
+    fn focus(&self, element: &str) -> Result<Option<Fallback>> {
+        let (_, r, raw, _) = self.element(element)?;
+        if raw.interfaces.component {
+            let grabbed: zbus::Result<bool> =
+                self.block_on(call(&self.conn, r, COMPONENT, "GrabFocus", &()));
+            if grabbed.unwrap_or(false) {
+                return Ok(None);
+            }
+        }
+        Ok(Some(self.click(element)?))
+    }
+}
+
+impl Drop for A11y {
+    /// Leaves the bus before ending its daemon, which zbus would otherwise
+    /// log as an error.
+    fn drop(&mut self) {
+        let conn = self.conn.clone();
+        let bus = self.bus.clone();
+        runtime().spawn(async move {
+            let _ = tokio::time::timeout(CALL, conn.close()).await;
+            drop(bus);
+        });
+    }
+}
+
+/// Calls `member` on `r` and reads its reply, within [`CALL`].
+async fn call<B, R>(
+    conn: &Connection,
+    r: &ObjRef,
+    iface: &str,
+    member: &str,
+    body: &B,
+) -> zbus::Result<R>
+where
+    B: serde::Serialize + zbus::zvariant::DynamicType,
+    R: for<'d> zbus::zvariant::DynamicDeserialize<'d>,
+{
+    let reply = tokio::time::timeout(
+        CALL,
+        conn.call_method(Some(r.0.as_str()), r.1.as_str(), Some(iface), member, body),
+    )
+    .await
+    .map_err(|_| zbus::Error::Failure(format!("{member} timed out")))??;
+    reply.body().deserialize()
+}
+
+/// A property, through `org.freedesktop.DBus.Properties.Get`.
+async fn property(conn: &Connection, r: &ObjRef, iface: &str, name: &str) -> Option<OwnedValue> {
+    call::<_, OwnedValue>(conn, r, PROPERTIES, "Get", &(iface, name))
+        .await
+        .ok()
+}
+
+async fn string_property(conn: &Connection, r: &ObjRef, name: &str) -> String {
+    property(conn, r, ACCESSIBLE, name)
+        .await
+        .and_then(|v| String::try_from(v).ok())
+        .unwrap_or_default()
+}
+
+async fn number_property(conn: &Connection, r: &ObjRef, name: &str) -> Option<f64> {
+    let v = property(conn, r, "org.a11y.atspi.Value", name).await?;
+    match &*v {
+        Value::F64(n) => Some(*n),
+        Value::I32(n) => Some(*n as f64),
+        Value::U32(n) => Some(*n as f64),
+        Value::I64(n) => Some(*n as f64),
+        _ => None,
+    }
+}
+
+async fn set_number(conn: &Connection, r: &ObjRef, v: f64) -> Result<()> {
+    call::<_, ()>(
+        conn,
+        r,
+        PROPERTIES,
+        "Set",
+        &("org.a11y.atspi.Value", "CurrentValue", Value::F64(v)),
+    )
+    .await
+    .map_err(|e| anyhow!("setting the value: {e}"))
+}
+
+/// Nudges a slider or spin button by its step.
+async fn step(conn: &Connection, r: &ObjRef, up: bool) -> Result<()> {
+    let now = number_property(conn, r, "CurrentValue")
+        .await
+        .ok_or_else(|| anyhow!("the element has no current value"))?;
+    let by = number_property(conn, r, "MinimumIncrement")
+        .await
+        .filter(|s| *s > 0.0)
+        .unwrap_or(1.0);
+    set_number(conn, r, if up { now + by } else { now - by }).await
+}
+
+async fn extents(conn: &Connection, r: &ObjRef) -> Option<(i32, i32, i32, i32)> {
+    call(conn, r, COMPONENT, "GetExtents", &(WINDOW_COORDS,))
+        .await
+        .ok()
+}
+
+async fn children(conn: &Connection, r: &ObjRef) -> Vec<ObjRef> {
+    call::<_, Vec<ObjRef>>(conn, r, ACCESSIBLE, "GetChildren", &())
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(name, path)| !name.is_empty() && path.as_str() != NULL)
+        .collect()
+}
+
+/// The toplevel that is `window`: by its title, else the active one, else
+/// the first shown.
+async fn find_window(conn: &Connection, apps: &[ObjRef], window: &WindowInfo) -> Result<ObjRef> {
+    let mut best: Option<(u32, ObjRef)> = None;
+    for app in apps.iter().rev() {
+        for top in children(conn, app).await {
+            let (name, states) = tokio::join!(
+                string_property(conn, &top, "Name"),
+                call::<_, Vec<u32>>(conn, &top, ACCESSIBLE, "GetState", &()),
+            );
+            let Ok(states) = states else { continue };
+            let states = States::from_words(&states);
+            if states.hidden() {
+                continue;
+            }
+            let title = window.title.trim();
+            let score = if !title.is_empty() && name.trim() == title {
+                4
+            } else if !title.is_empty() && !name.is_empty() && title.contains(name.trim()) {
+                3
+            } else if states.has(map::state::ACTIVE) {
+                2
+            } else {
+                1
+            };
+            if best.as_ref().is_none_or(|(s, _)| score > *s) {
+                best = Some((score, top));
+            }
+        }
+    }
+    best.map(|(_, r)| r).ok_or_else(|| {
+        anyhow!("the app has no window in its accessibility tree (yet); try again in a moment")
+    })
+}
+
+/// Reads one element: what it is, and the references of its children.
+/// `None` for one that is gone, hidden, or does not answer.
+async fn read(conn: &Connection, r: &ObjRef) -> Option<(Raw, Vec<ObjRef>)> {
+    let (role, states, interfaces, name, description, kids) = tokio::join!(
+        call::<_, String>(conn, r, ACCESSIBLE, "GetRoleName", &()),
+        call::<_, Vec<u32>>(conn, r, ACCESSIBLE, "GetState", &()),
+        call::<_, Vec<String>>(conn, r, ACCESSIBLE, "GetInterfaces", &()),
+        string_property(conn, r, "Name"),
+        string_property(conn, r, "Description"),
+        children(conn, r),
+    );
+    let role = role.ok()?;
+    let states = States::from_words(&states.unwrap_or_default());
+    if states.hidden() {
+        return None;
+    }
+    let interfaces = Interfaces::parse(&interfaces.unwrap_or_default());
+    // A field's text is its value; a document's text is everything in it,
+    // and a password's is not for showing.
+    let wants_text = interfaces.text
+        && role != "password text"
+        && (states.has(map::state::EDITABLE)
+            || matches!(
+                role.as_str(),
+                "entry" | "text box" | "spin button" | "editbar"
+            )
+            || (name.is_empty() && matches!(role.as_str(), "label" | "static" | "text")));
+    let (extents, actions, text, value) = tokio::join!(
+        async {
+            if interfaces.component {
+                extents(conn, r).await
+            } else {
+                None
+            }
+        },
+        async {
+            if interfaces.action {
+                let listed =
+                    call::<_, Vec<(String, String, String)>>(conn, r, ACTION, "GetActions", &())
+                        .await
+                        .unwrap_or_default();
+                // Chromium leaves the names out of the list, but gives them
+                // one at a time.
+                let mut names = Vec::with_capacity(listed.len());
+                for (i, (name, _, _)) in listed.into_iter().enumerate() {
+                    names.push(if name.is_empty() {
+                        call::<_, String>(conn, r, ACTION, "GetName", &(i as i32,))
+                            .await
+                            .unwrap_or_default()
+                    } else {
+                        name
+                    });
+                }
+                names
+            } else {
+                Vec::new()
+            }
+        },
+        async {
+            if wants_text {
+                call::<_, String>(conn, r, "org.a11y.atspi.Text", "GetText", &(0i32, -1i32))
+                    .await
+                    .ok()
+                    .map(|mut t| {
+                        if t.len() > MAX_TEXT {
+                            let mut cut = MAX_TEXT;
+                            while !t.is_char_boundary(cut) {
+                                cut -= 1;
+                            }
+                            t.truncate(cut);
+                        }
+                        t
+                    })
+            } else {
+                None
+            }
+        },
+        async {
+            if interfaces.value && !interfaces.editable_text {
+                number_property(conn, r, "CurrentValue").await
+            } else {
+                None
+            }
+        },
+    );
+    Some((
+        Raw {
+            role,
+            name,
+            description,
+            states,
+            interfaces,
+            extents,
+            actions,
+            text,
+            value,
+            children: Vec::new(),
+        },
+        kids,
+    ))
+}
+
+/// Walks the tree under `root` a level at a time, within the node budget,
+/// the depth limit and [`WALK`]. The root is element 0.
+async fn walk(conn: &Connection, root: ObjRef, opts: &TreeOptions) -> (Vec<ObjRef>, Vec<Raw>) {
+    let deadline = Instant::now() + WALK;
+    let mut refs: Vec<ObjRef> = Vec::new();
+    let mut raws: Vec<Raw> = Vec::new();
+    // Toolkits have been known to list an element under itself.
+    let mut seen: HashSet<ObjRef> = HashSet::new();
+    // (reference, parent index)
+    let mut level: Vec<(ObjRef, Option<usize>)> = vec![(root, None)];
+    let mut depth = 0;
+    while !level.is_empty() {
+        let room = opts.max_nodes.max(1).saturating_sub(raws.len());
+        level.truncate(room);
+        level.retain(|(r, _)| seen.insert(r.clone()));
+        let read: Vec<_> = stream::iter(level)
+            .map(|(r, parent)| async move {
+                let got = read(conn, &r).await;
+                (r, parent, got)
+            })
+            .buffered(CONCURRENT)
+            .collect()
+            .await;
+        let mut next = Vec::new();
+        for (r, parent, got) in read {
+            let Some((raw, kids)) = got else { continue };
+            let i = raws.len();
+            if let Some(p) = parent {
+                raws[p].children.push(i);
+            }
+            refs.push(r);
+            raws.push(raw);
+            if depth < opts.max_depth {
+                next.extend(kids.into_iter().map(|k| (k, Some(i))));
+            }
+        }
+        if raws.is_empty() || Instant::now() > deadline {
+            break;
+        }
+        level = next;
+        depth += 1;
+    }
+    if raws.is_empty() {
+        // The window answered nothing: show it as an empty window rather
+        // than fail, so the caller still gets the picture.
+        raws.push(Raw {
+            role: "frame".into(),
+            ..Default::default()
+        });
+        refs.push((String::new(), OwnedObjectPath::try_from(NULL).unwrap()));
+    }
+    (refs, raws)
+}
