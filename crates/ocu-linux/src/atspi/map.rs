@@ -483,3 +483,23 @@ mod tests {
         );
         assert_eq!(find_action(&raws[0].actions, "showmenu"), Some(1));
     }
+
+    #[test]
+    fn values_and_labels() {
+        let mut slider = raw("slider", "Volume");
+        slider.value = Some(40.0);
+        slider.interfaces.value = true;
+        let mut label = raw("label", "");
+        label.text = Some("Hello".into());
+        let raws = vec![slider, label];
+        let mut elements = Vec::new();
+        let s = build(&raws, 0, (0.0, 0.0), &mut elements);
+        assert_eq!(s.value.as_deref(), Some("40"));
+        assert_eq!(s.actions, ["increment", "decrement"]);
+        let l = build(&raws, 1, (0.0, 0.0), &mut elements);
+        assert_eq!(
+            (l.name.as_deref(), l.value.as_deref()),
+            (Some("Hello"), None)
+        );
+    }
+}
