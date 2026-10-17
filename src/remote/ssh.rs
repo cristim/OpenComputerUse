@@ -310,3 +310,403 @@ mkdir -p "$HOME/.local/bin"
 if [ "$("$bin" --version 2>/dev/null || true)" != "opencomputeruse $OCU_VERSION" ]; then
   tmp="$bin.new.$$"
   fetch "$tmp" "$OCU_RELEASES/v$OCU_VERSION/opencomputeruse-linux-$arch" \
+    || { rm -f "$tmp"; fail "could not download release v$OCU_VERSION for $arch"; }
+  chmod 755 "$tmp"
+  "$tmp" --version >/dev/null || fail "the downloaded binary does not run here"
+  require_device_cli "$tmp"
+  mv -f "$tmp" "$bin"
+fi
+"$bin" --version >/dev/null || fail "the downloaded binary does not run here"
+require_device_cli "$bin"
+
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+systemctl --user show-environment >/dev/null 2>&1 \
+  || fail "no systemd user manager for $(id -un) (is this a login session?)"
+loginctl enable-linger "$(id -un)" 2>/dev/null \
+  || echo "ocu-setup: warning: could not enable linger; the server stops at logout and starts only at login" >&2
+
+"$bin" serve --install --port "$OCU_PORT" --listen-on 127.0.0.1
+
+"#,
+    listeners_fn!(),
+    r#"i=0
+while :; do
+  out=$(listeners) || fail "need ss or /proc/net/tcp to check what the server listens on"
+  printf '%s\n' "$out" | grep -qx "127.0.0.1:$OCU_PORT" && break
+  i=$((i + 1))
+  [ "$i" -lt 10 ] || fail "the server is not listening on 127.0.0.1:$OCU_PORT"
+  sleep 1
+done
+bad=$(printf '%s\n' "$out" | grep -E ":$OCU_PORT\$" | grep -vx "127.0.0.1:$OCU_PORT" || true)
+[ -z "$bad" ] || fail "the server also listens on $bad; refusing to leave it exposed"
+echo "ocu-setup: serving on 127.0.0.1:$OCU_PORT" >&2
+"#
+);
+
+/// Finds an existing install and checks that it serves on `$OCU_PORT` where a
+/// tunnel to 127.0.0.1 gets through. Changes nothing on the host. stdout is
+/// the binary's path; the version and warnings go to stderr.
+const CHECK_BODY: &str = concat!(
+    r#"set -eu
+fail() { echo "ocu-setup: $*" >&2; exit 1; }
+"#,
+    device_cli_fn!(),
+    r#"
+bin=
+c=$(command -v opencomputeruse 2>/dev/null || true)
+case "$c" in /*) [ -x "$c" ] && bin=$c ;; esac
+for c in /Applications/OpenComputerUse.app/Contents/MacOS/opencomputeruse \
+  "$HOME/Applications/OpenComputerUse.app/Contents/MacOS/opencomputeruse" \
+  "$HOME/.local/bin/opencomputeruse"; do
+  if [ -z "$bin" ] && [ -x "$c" ]; then bin=$c; fi
+done
+[ -n "$bin" ] || fail "opencomputeruse is not installed on this host (looked on PATH, in /Applications, ~/Applications and ~/.local/bin); install it there, or run without --use-installed"
+ver=$("$bin" --version 2>/dev/null) || fail "$bin does not run here"
+require_device_cli "$bin"
+echo "ocu-version: $ver" >&2
+
+"#,
+    listeners_fn!(),
+    r#"
+if [ "$(uname -s)" = Darwin ]; then
+  command -v lsof >/dev/null 2>&1 || fail "need lsof to check what the server listens on"
+  out=$(lsof -nP -iTCP:"$OCU_PORT" -sTCP:LISTEN -Fn | sed -n 's/^n//p')
+  none="cannot verify that anything listens on port $OCU_PORT (lsof shows only this user's processes); turn the HTTP server on first if it is off"
+else
+  out=$(listeners) || fail "need ss or /proc/net/tcp to check what the server listens on"
+  none="nothing listens on port $OCU_PORT; turn the HTTP server on first"
+fi
+mine=$(printf '%s\n' "$out" | grep -E ":$OCU_PORT\$" || true)
+[ -n "$mine" ] || fail "$none"
+reach=$(printf '%s\n' "$mine" | grep -xE '(127\.0\.0\.1|0\.0\.0\.0|\*|\[::\]|\[::ffff:127\.0\.0\.1\]|\[::ffff:0\.0\.0\.0\]):'"$OCU_PORT" || true)
+[ -n "$reach" ] || fail "the server listens only on $(printf '%s' "$mine" | tr '\n' ' '), which a tunnel to 127.0.0.1 cannot reach; set listen_on to 127.0.0.1 or all"
+open=$(printf '%s\n' "$mine" | grep -vxE '(127\.0\.0\.1|\[::1\]|\[::ffff:127\.0\.0\.1\]):'"$OCU_PORT" || true)
+[ -z "$open" ] || echo "ocu-setup: warning: the server also listens on $(printf '%s' "$open" | tr '\n' ' '), not just loopback; limit it with listen_on if that is unintended" >&2
+printf '%s\n' "$bin"
+"#
+);
+
+const DEVICE_ADD_BODY: &str = r#"set -eu
+exec "${OCU_BIN:-$HOME/.local/bin/opencomputeruse}" device add --name "$OCU_NAME" --url "$OCU_URL" ${OCU_REPLACE:+--replace}
+"#;
+
+const DEVICE_REMOVE_BODY: &str = r#"set -eu
+exec "${OCU_BIN:-$HOME/.local/bin/opencomputeruse}" device remove --name "$OCU_NAME"
+"#;
+
+/// The script to feed `sh -s` on the remote: a few quoted assignments, then
+/// a body that is the same every time.
+pub fn remote_script(job: &RemoteJob) -> Result<String> {
+    let mut s = String::new();
+    let mut set = |k: &str, v: &str| s.push_str(&format!("{k}={}\n", sh_quote(v)));
+    let body = match job {
+        RemoteJob::Install { version, port } => {
+            ensure!(
+                !version.is_empty()
+                    && version
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '+' | '-')),
+                "odd version \"{version}\""
+            );
+            set("OCU_VERSION", version);
+            set("OCU_PORT", &port.to_string());
+            set("OCU_RELEASES", RELEASES_DOWNLOAD);
+            INSTALL_BODY
+        }
+        RemoteJob::Check { port } => {
+            set("OCU_PORT", &port.to_string());
+            CHECK_BODY
+        }
+        RemoteJob::DeviceAdd {
+            bin,
+            name,
+            url,
+            replace,
+        } => {
+            validate_name(name)?;
+            ensure!(
+                url.starts_with("http://127.0.0.1:")
+                    && url
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '/' | '.')),
+                "odd url \"{url}\""
+            );
+            if let Some(b) = bin {
+                validate_remote_bin(b)?;
+                set("OCU_BIN", b);
+            }
+            set("OCU_NAME", name);
+            set("OCU_URL", url);
+            set("OCU_REPLACE", if *replace { "1" } else { "" });
+            DEVICE_ADD_BODY
+        }
+        RemoteJob::DeviceRemove { bin, name } => {
+            validate_name(name)?;
+            if let Some(b) = bin {
+                validate_remote_bin(b)?;
+                set("OCU_BIN", b);
+            }
+            set("OCU_NAME", name);
+            DEVICE_REMOVE_BODY
+        }
+    };
+    s.push_str(body);
+    Ok(s)
+}
+
+// -------------------------------------------------------------- tunnel
+
+/// systemd's quoting for one `ExecStart=` word.
+pub fn systemd_quote(s: &str) -> String {
+    let body = s
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('%', "%%")
+        .replace('$', "$$");
+    format!("\"{body}\"")
+}
+
+pub fn unit_file_name(name: &str) -> String {
+    format!("{UNIT_PREFIX}{name}.service")
+}
+
+pub fn launchd_label(name: &str) -> String {
+    format!("{LABEL_PREFIX}{name}")
+}
+
+/// A systemd user unit that keeps the tunnel up, retrying forever.
+pub fn tunnel_unit(name: &str, host: &str, ssh: &str, args: &[String]) -> Result<String> {
+    validate_name(name)?;
+    validate_path(ssh)?;
+    let exec: Vec<String> = std::iter::once(ssh)
+        .chain(args.iter().map(String::as_str))
+        .map(systemd_quote)
+        .collect();
+    Ok(format!(
+        "[Unit]\nDescription=OpenComputerUse SSH tunnel to {host} ({name})\nStartLimitIntervalSec=0\n\n[Service]\nExecStart={}\nRestart=always\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n",
+        exec.join(" ")
+    ))
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// A LaunchAgent that keeps the tunnel up from login on.
+pub fn tunnel_plist(name: &str, ssh: &str, args: &[String]) -> Result<String> {
+    validate_name(name)?;
+    validate_path(ssh)?;
+    let words: String = std::iter::once(ssh)
+        .chain(args.iter().map(String::as_str))
+        .map(|w| format!("\t\t<string>{}</string>\n", xml_escape(w)))
+        .collect();
+    Ok(format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>{}</string>
+	<key>ProgramArguments</key>
+	<array>
+{words}	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>ThrottleInterval</key>
+	<integer>10</integer>
+</dict>
+</plist>
+"#,
+        xml_escape(&launchd_label(name))
+    ))
+}
+
+/// The local port a tunnel unit or plist forwards from.
+pub fn tunnel_port(text: &str) -> Option<u16> {
+    let head = &text[..text.find(":127.0.0.1:")?];
+    let digits: String = head
+        .chars()
+        .rev()
+        .take_while(char::is_ascii_digit)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    digits.parse().ok()
+}
+
+/// The tunnels already set up in `dir`, as (name, local port), from files
+/// named `prefix` + name + `suffix`.
+fn existing_tunnels(dir: &Path, prefix: &str, suffix: &str) -> Vec<(String, u16)> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|e| {
+            let file = e.file_name().to_string_lossy().into_owned();
+            let name = file.strip_prefix(prefix)?.strip_suffix(suffix)?.to_string();
+            let port = tunnel_port(&std::fs::read_to_string(e.path()).ok()?)?;
+            Some((name, port))
+        })
+        .collect()
+}
+
+/// The local port for `name`'s tunnel: the one its unit already forwards
+/// from, else the first free one from 18642 that no other tunnel uses.
+pub fn pick_port(
+    name: &str,
+    existing: &[(String, u16)],
+    is_free: impl Fn(u16) -> bool,
+) -> Result<u16> {
+    if let Some((_, port)) = existing.iter().find(|(n, _)| n == name) {
+        return Ok(*port);
+    }
+    let taken: HashSet<u16> = existing.iter().map(|(_, p)| *p).collect();
+    (FIRST_LOCAL_PORT..FIRST_LOCAL_PORT + 200)
+        .find(|p| !taken.contains(p) && is_free(*p))
+        .context("no free local port from 18642 up")
+}
+
+// -------------------------------------------------------------- runner
+
+/// What a setup needs, from `ssh-setup`'s arguments or the app's form.
+#[derive(Debug, Clone)]
+pub struct Options {
+    pub host: String,
+    pub name: String,
+    pub key: Option<String>,
+    /// Connect to an opencomputeruse already on the remote instead of
+    /// installing one.
+    pub use_installed: bool,
+    pub remote_port: u16,
+    /// Give a remote device of the same name a new key.
+    pub replace: bool,
+}
+
+impl Options {
+    /// Checks the values, with a leading `~/` in the key path expanded.
+    pub fn new(
+        host: &str,
+        name: &str,
+        key: Option<&str>,
+        use_installed: bool,
+        remote_port: Option<u16>,
+        replace: bool,
+    ) -> Result<Self> {
+        ensure!(
+            use_installed || remote_port.is_none(),
+            "--remote-port only goes with --use-installed"
+        );
+        let key = key.map(|k| match k.strip_prefix("~/") {
+            Some(rest) => crate::clients::home()
+                .join(rest)
+                .to_string_lossy()
+                .into_owned(),
+            None => k.to_string(),
+        });
+        validate_host(host)?;
+        validate_name(name)?;
+        if let Some(k) = &key {
+            validate_path(k)?;
+            ensure!(Path::new(k).is_file(), "no key file at {k}");
+        }
+        Ok(Self {
+            host: host.into(),
+            name: name.into(),
+            key,
+            use_installed,
+            remote_port: remote_port.unwrap_or(REMOTE_PORT),
+            replace,
+        })
+    }
+}
+
+fn parse_args(args: &[String]) -> Result<Options> {
+    let (mut host, mut name, mut key, mut remote_port) = (None, None, None, None);
+    let (mut use_installed, mut replace) = (false, false);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--name" => name = it.next().cloned(),
+            "-i" | "--identity" => key = it.next().cloned(),
+            "--use-installed" => use_installed = true,
+            "--replace" => replace = true,
+            "--remote-port" => {
+                let v = it.next().map(String::as_str).unwrap_or_default();
+                remote_port = Some(
+                    v.parse::<u16>()
+                        .ok()
+                        .filter(|p| *p != 0)
+                        .with_context(|| format!("--remote-port takes 1 to 65535, not \"{v}\""))?,
+                );
+            }
+            _ if a.starts_with('-') => bail!("unknown option \"{a}\" for ssh-setup"),
+            _ if host.is_none() => host = Some(a.clone()),
+            _ => bail!("unexpected \"{a}\""),
+        }
+    }
+    let usage = "usage: opencomputeruse ssh-setup HOST --name NAME [-i KEYFILE] [--replace] [--use-installed [--remote-port P]] (HOST is an SSH alias or user@host)";
+    let (host, name) = (host.context(usage)?, name.context(usage)?);
+    Options::new(
+        &host,
+        &name,
+        key.as_deref(),
+        use_installed,
+        remote_port,
+        replace,
+    )
+}
+
+/// What the remote check reported.
+#[derive(Debug, PartialEq)]
+struct Checked {
+    bin: String,
+    warnings: Vec<String>,
+}
+
+/// Reads the check script's output: the binary on the last stdout line, its
+/// version and the script's warnings on stderr. A different version from
+/// `local_version` is a warning, not an error.
+fn parse_check(stdout: &str, stderr: &str, local_version: &str) -> Result<Checked> {
+    let bin = last_line(stdout);
+    validate_remote_bin(bin)?;
+    let mut warnings: Vec<String> = stderr
+        .lines()
+        .filter_map(|l| l.strip_prefix("ocu-setup: warning: "))
+        .map(String::from)
+        .collect();
+    let remote = stderr
+        .lines()
+        .find_map(|l| l.strip_prefix("ocu-version: opencomputeruse "))
+        .map(str::trim);
+    match remote {
+        Some(v) if v == local_version => {}
+        Some(v) => warnings.push(format!(
+            "the remote runs opencomputeruse {v}, this computer {local_version}; they may not match"
+        )),
+        None => warnings.push("the remote did not report its version".into()),
+    }
+    Ok(Checked {
+        bin: bin.into(),
+        warnings,
+    })
+}
+
+/// The first `ssh` on PATH, which must be a path that is safe in a unit or
+/// plist; with none on PATH, `/usr/bin/ssh`.
+fn ssh_from_path(path: &std::ffi::OsStr) -> Result<String> {
+    let Some(found) = std::env::split_paths(path)
+        .filter(|d| d.is_absolute())
+        .map(|d| d.join("ssh"))
+        .find(|p| p.is_file())
+    else {
+        return Ok("/usr/bin/ssh".into());
+    };
+    let found = found.to_string_lossy().into_owned();
+    validate_path(&found).with_context(|| format!("the ssh on PATH, {found}, cannot be used"))?;
+    Ok(found)
