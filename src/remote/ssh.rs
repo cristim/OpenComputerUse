@@ -1910,3 +1910,312 @@ mod tests {
         }
 
         /// Runs `job` as the remote would, as `sh -s` with the fake HOME and
+        /// PATH; (success, stdout, stderr).
+        fn run(&self, job: &RemoteJob) -> (bool, String, String) {
+            let mut child = Command::new("sh")
+                .arg("-s")
+                .env_clear()
+                .env("HOME", &self.home)
+                .env("PATH", format!("{}:/usr/bin:/bin", self.bins.display()))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(remote_script(job).unwrap().as_bytes())
+                .unwrap();
+            let out = child.wait_with_output().unwrap();
+            (
+                out.status.success(),
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            )
+        }
+
+        fn check(&self) -> (bool, String, String) {
+            self.run(&RemoteJob::Check { port: 8642 })
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for Fake {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// What `device list` does in a release without the device commands,
+    /// and in one with them.
+    #[cfg(unix)]
+    const OLD: &str = "echo 'opencomputeruse: unknown command \"device\"' >&2; exit 1";
+    #[cfg(unix)]
+    const NEW: &str = "[ \"$2\" = list ]";
+
+    #[test]
+    #[cfg(unix)]
+    fn installer_checks_device_support_before_replacing_or_starting() {
+        for downloaded in [false, true] {
+            for compatible in [false, true] {
+                let f = Fake::new("install-capability");
+                f.linux(&["127.0.0.1:8642"]);
+                f.exe(
+                    &f.bin("uname"),
+                    "case \"$1\" in -s) echo Linux ;; -m) echo aarch64 ;; esac",
+                );
+                let effects = f.dir.join("effects");
+                let binary = |version: &str, device: &str| {
+                    format!(
+                        "case \"$1\" in --version) echo 'opencomputeruse {version}' ;; device) {device} ;; serve) echo serve >> '{}' ;; esac",
+                        effects.display()
+                    )
+                };
+                let usage = if compatible { NEW } else { OLD };
+                let installed = f.home.join(".local/bin/opencomputeruse");
+                f.exe(
+                    &installed,
+                    &binary(if downloaded { "old" } else { "9.9.9" }, usage),
+                );
+                let original = std::fs::read(&installed).unwrap();
+                let release = f.dir.join("release");
+                f.exe(&release, &binary("9.9.9", usage));
+                f.exe(
+                    &f.bin("curl"),
+                    &format!("cp '{}' \"$5\"", release.display()),
+                );
+                for cli in ["systemctl", "loginctl"] {
+                    f.exe(
+                        &f.bin(cli),
+                        &format!("echo {cli} >> '{}'", effects.display()),
+                    );
+                }
+                let (ok, _, err) = f.run(&RemoteJob::Install {
+                    version: "9.9.9",
+                    port: 8642,
+                });
+                if compatible {
+                    assert!(ok, "{err}");
+                    let effects = std::fs::read_to_string(&effects).unwrap();
+                    assert_eq!(effects, "systemctl\nloginctl\nserve\n");
+                    assert_eq!(
+                        std::fs::read(&installed).unwrap(),
+                        std::fs::read(&release).unwrap()
+                    );
+                } else {
+                    assert!(!ok && err.contains("too old"), "{err}");
+                    assert_eq!(std::fs::read(&installed).unwrap(), original);
+                    assert!(!effects.exists());
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn check_finds_a_loopback_listener() {
+        for listeners in [
+            &["127.0.0.1:8642"][..],
+            &["127.0.0.1:8642", "[::1]:8642"],
+            &["[::ffff:127.0.0.1]:8642", "0.0.0.0:22"],
+        ] {
+            let f = Fake::new("found");
+            f.ocu(NEW);
+            f.linux(listeners);
+            let (ok, out, err) = f.check();
+            assert!(ok, "{listeners:?}: {err}");
+            assert_eq!(out, format!("{}\n", f.bin("opencomputeruse").display()));
+            assert!(err.contains("ocu-version: opencomputeruse 9.9.9"), "{err}");
+            assert!(!err.contains("warning"), "{err}");
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn check_reports_a_binary_with_spaces_in_its_path() {
+        let mut f = Fake::new("spaces");
+        f.bins = f.dir.join("my bin");
+        f.ocu(NEW);
+        f.linux(&["127.0.0.1:8642"]);
+        let (ok, out, err) = f.check();
+        assert!(ok, "{err}");
+        assert_eq!(out, format!("{}\n", f.bin("opencomputeruse").display()));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn check_fails_when_nothing_is_installed() {
+        let apps = [
+            "/Applications/OpenComputerUse.app/Contents/MacOS/opencomputeruse",
+            "/usr/bin/opencomputeruse",
+        ];
+        if apps.iter().any(|a| Path::new(a).exists()) {
+            return; // this machine has a real install the script would find
+        }
+        let f = Fake::new("none");
+        f.linux(&["127.0.0.1:8642"]);
+        let (ok, out, err) = f.check();
+        assert!(!ok && out.is_empty());
+        assert!(err.contains("not installed"), "{err}");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn check_fails_on_a_binary_without_the_device_commands() {
+        let f = Fake::new("old");
+        f.ocu(OLD);
+        f.linux(&["127.0.0.1:8642"]);
+        let (ok, _, err) = f.check();
+        assert!(!ok && err.contains("too old"), "{err}");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn check_fails_when_nothing_listens() {
+        let f = Fake::new("quiet");
+        f.ocu(NEW);
+        f.linux(&["127.0.0.1:22", "0.0.0.0:80"]);
+        let (ok, _, err) = f.check();
+        assert!(!ok && err.contains("nothing listens on port 8642"), "{err}");
+        assert!(err.contains("turn the HTTP server on"), "{err}");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn check_fails_when_the_listener_is_not_reachable_through_127_0_0_1() {
+        for (listeners, shown) in [
+            (&["10.0.0.5:8642"][..], "10.0.0.5:8642"),
+            (&["[::1]:8642"], "[::1]:8642"),
+            (&["10.0.0.5:8642", "[::1]:8642"], "10.0.0.5:8642"),
+        ] {
+            let f = Fake::new("elsewhere");
+            f.ocu(NEW);
+            f.linux(listeners);
+            let (ok, out, err) = f.check();
+            assert!(!ok && out.is_empty(), "{listeners:?}");
+            assert!(
+                err.contains("listens only on") && err.contains(shown),
+                "{err}"
+            );
+            assert!(err.contains("listen_on"), "{err}");
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn check_warns_about_wildcard_and_extra_listeners_but_passes() {
+        for (listeners, shown) in [
+            (&["*:8642"][..], "*:8642"),
+            (&["0.0.0.0:8642"], "0.0.0.0:8642"),
+            (&["[::]:8642"], "[::]:8642"),
+            (&["127.0.0.1:8642", "10.0.0.5:8642"], "10.0.0.5:8642"),
+        ] {
+            let f = Fake::new("wild");
+            f.ocu(NEW);
+            f.linux(listeners);
+            let (ok, out, err) = f.check();
+            assert!(ok && !out.is_empty(), "{listeners:?}: {err}");
+            let warning = err
+                .lines()
+                .find(|l| l.starts_with("ocu-setup: warning:"))
+                .unwrap_or_else(|| panic!("no warning for {listeners:?}: {err}"));
+            assert!(warning.contains(shown), "{warning}");
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn check_on_macos_uses_lsof() {
+        let f = Fake::new("mac");
+        f.ocu(NEW);
+        f.mac(&["127.0.0.1:8642"]);
+        let (ok, _, err) = f.check();
+        assert!(ok && !err.contains("warning"), "{err}");
+
+        f.mac(&["*:8642"]);
+        let (ok, _, err) = f.check();
+        assert!(ok && err.contains("warning"), "{err}");
+
+        f.mac(&["[::1]:8642"]);
+        let (ok, _, err) = f.check();
+        assert!(!ok && err.contains("[::1]:8642"), "{err}");
+
+        f.mac(&[]);
+        let (ok, _, err) = f.check();
+        assert!(!ok && err.contains("cannot verify"), "{err}");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn device_jobs_run_the_located_binary_with_a_quoted_path() {
+        let f = Fake::new("device");
+        let tricky = f.dir.join("My Apps").join("it's");
+        let bin = tricky.join("opencomputeruse");
+        f.exe(&bin, "echo \"$@\"");
+        let bin = bin.to_string_lossy().into_owned();
+        let add = f.run(&RemoteJob::DeviceAdd {
+            bin: Some(&bin),
+            name: "box",
+            url: "http://127.0.0.1:18642",
+            replace: false,
+        });
+        assert_eq!(
+            add,
+            (
+                true,
+                "device add --name box --url http://127.0.0.1:18642\n".into(),
+                String::new()
+            )
+        );
+        let rm = f.run(&RemoteJob::DeviceRemove {
+            bin: Some(&bin),
+            name: "box",
+        });
+        assert_eq!(
+            rm,
+            (true, "device remove --name box\n".into(), String::new())
+        );
+
+        f.exe(
+            &f.dir.join("home/.local/bin/opencomputeruse"),
+            "echo installed \"$1\"",
+        );
+        let add = f.run(&RemoteJob::DeviceAdd {
+            bin: None,
+            name: "box",
+            url: "http://127.0.0.1:18642",
+            replace: false,
+        });
+        assert_eq!(add.1, "installed device\n");
+
+        let add = f.run(&RemoteJob::DeviceAdd {
+            bin: Some(&bin),
+            name: "box",
+            url: "http://127.0.0.1:18642",
+            replace: true,
+        });
+        assert_eq!(
+            add.1,
+            "device add --name box --url http://127.0.0.1:18642 --replace\n"
+        );
+    }
+
+    #[test]
+    fn the_app_gets_a_hint_for_logins_it_cannot_make() {
+        let unknown = "No ED25519 host key is known for box and you have requested strict checking.\r\nHost key verification failed.";
+        assert!(login_hint("box", unknown).unwrap().contains("`ssh box`"));
+        assert!(login_hint("box", "me@box: Permission denied (publickey).")
+            .unwrap()
+            .contains("without a prompt"));
+        assert_eq!(login_hint("box", "Connection refused"), None);
+    }
+
+    #[test]
+    fn keys_have_a_fixed_shape() {
+        assert!(is_key("ocu_0123abcd"));
+        assert!(!is_key("ocu_"));
+        assert!(!is_key("Warning: something"));
+    }
+}
