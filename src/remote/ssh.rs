@@ -710,3 +710,403 @@ fn ssh_from_path(path: &std::ffi::OsStr) -> Result<String> {
     let found = found.to_string_lossy().into_owned();
     validate_path(&found).with_context(|| format!("the ssh on PATH, {found}, cannot be used"))?;
     Ok(found)
+}
+
+fn find_ssh() -> Result<String> {
+    ssh_from_path(&std::env::var_os("PATH").unwrap_or_default())
+}
+
+struct Out {
+    stdout: String,
+    stderr: String,
+}
+
+fn run_checked(
+    argv: &[String],
+    script: Option<&str>,
+    tty: bool,
+    capture_stderr: bool,
+    what: &str,
+) -> Result<Out> {
+    let (ok, out) = run_ssh_status(argv, script, tty, capture_stderr)?;
+    ensure!(ok, "{what} failed{}", detail(&out.stderr));
+    Ok(out)
+}
+
+/// ": " and ssh's complaint, if it made one.
+fn detail(stderr: &str) -> String {
+    match stderr.trim() {
+        "" => String::new(),
+        e => format!(": {e}"),
+    }
+}
+
+/// Runs ssh with `script` on stdin if given. stdout is captured. With a
+/// terminal (`tty`) stderr is captured only when asked, else passed through,
+/// and without a script ssh may read the terminal; without one, stderr is
+/// always captured and there is nothing to read.
+fn run_ssh_status(
+    argv: &[String],
+    script: Option<&str>,
+    tty: bool,
+    capture_stderr: bool,
+) -> Result<(bool, Out)> {
+    let mut cmd = Command::new(find_ssh()?);
+    cmd.args(argv)
+        .stdin(match (script, tty) {
+            (Some(_), _) => Stdio::piped(),
+            (None, true) => Stdio::inherit(),
+            (None, false) => Stdio::null(),
+        })
+        .stdout(Stdio::piped())
+        .stderr(if capture_stderr || !tty {
+            Stdio::piped()
+        } else {
+            Stdio::inherit()
+        });
+    let mut child = cmd.spawn().context("running ssh")?;
+    // ssh may exit before reading the script; its stderr says why.
+    let written = match script {
+        Some(script) => child
+            .stdin
+            .take()
+            .context("no stdin for ssh")?
+            .write_all(script.as_bytes()),
+        None => Ok(()),
+    };
+    let out = child.wait_with_output()?;
+    if let Err(e) = written {
+        ensure!(
+            e.kind() == std::io::ErrorKind::BrokenPipe,
+            "writing to ssh: {e}"
+        );
+    }
+    Ok((
+        out.status.success(),
+        Out {
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        },
+    ))
+}
+
+fn uid() -> u32 {
+    #[cfg(unix)]
+    return unsafe { libc::getuid() };
+    #[cfg(not(unix))]
+    0
+}
+
+fn unit_dir() -> PathBuf {
+    if cfg!(target_os = "macos") {
+        crate::clients::home().join("Library/LaunchAgents")
+    } else {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| crate::clients::home().join(".config"))
+            .join("systemd/user")
+    }
+}
+
+fn tunnel_file(name: &str) -> PathBuf {
+    if cfg!(target_os = "macos") {
+        unit_dir().join(format!("{}.plist", launchd_label(name)))
+    } else {
+        unit_dir().join(unit_file_name(name))
+    }
+}
+
+fn run(program: &str, a: &[&str]) -> Result<bool> {
+    Ok(Command::new(program)
+        .args(a)
+        .status()
+        .with_context(|| format!("running {program}"))?
+        .success())
+}
+
+/// Loads the unit or plist at `tunnel_file(name)` and (re)starts it; it then
+/// restarts on its own whenever ssh exits.
+fn start_tunnel(name: &str) -> Result<()> {
+    let path = tunnel_file(name);
+    if cfg!(target_os = "macos") {
+        let domain = format!("gui/{}", uid());
+        let _ = run(
+            "launchctl",
+            &["bootout", &format!("{domain}/{}", launchd_label(name))],
+        );
+        // bootout returns before the label is gone, and bootstrap then fails.
+        for attempt in 0..10 {
+            if run(
+                "launchctl",
+                &["bootstrap", &domain, &path.to_string_lossy()],
+            )? {
+                return Ok(());
+            }
+            if attempt < 9 {
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        }
+        bail!("launchctl bootstrap failed");
+    }
+    let unit = unit_file_name(name);
+    ensure!(
+        run("systemctl", &["--user", "daemon-reload"])?,
+        "systemctl --user daemon-reload failed"
+    );
+    ensure!(
+        run("systemctl", &["--user", "enable", &unit])?,
+        "systemctl --user enable failed"
+    );
+    ensure!(
+        run("systemctl", &["--user", "restart", &unit])?,
+        "systemctl --user restart failed"
+    );
+    Ok(())
+}
+
+/// Stops the tunnel and deletes its unit or plist; best effort.
+fn remove_tunnel(name: &str) {
+    if cfg!(target_os = "macos") {
+        let domain = format!("gui/{}", uid());
+        let _ = run(
+            "launchctl",
+            &["bootout", &format!("{domain}/{}", launchd_label(name))],
+        );
+    } else {
+        let _ = run(
+            "systemctl",
+            &["--user", "disable", "--now", &unit_file_name(name)],
+        );
+    }
+    let _ = std::fs::remove_file(tunnel_file(name));
+    if !cfg!(target_os = "macos") {
+        let _ = run("systemctl", &["--user", "daemon-reload"]);
+    }
+}
+
+fn install_tunnel(t: &Target, name: &str, local: u16, remote_port: u16) -> Result<()> {
+    let ssh = find_ssh()?;
+    let args = tunnel_args(t, local, remote_port);
+    std::fs::create_dir_all(unit_dir())?;
+    let text = if cfg!(target_os = "macos") {
+        tunnel_plist(name, &ssh, &args)?
+    } else {
+        tunnel_unit(name, &t.host, &ssh, &args)?
+    };
+    std::fs::write(tunnel_file(name), text)?;
+    start_tunnel(name)
+}
+
+/// After a failed setup: a tunnel made for this run goes away; one that was
+/// replaced gets its old file and a restart.
+fn undo_tunnel(name: &str, previous: Option<&str>) {
+    match previous {
+        None => remove_tunnel(name),
+        Some(text) => {
+            if std::fs::write(tunnel_file(name), text).is_err() || start_tunnel(name).is_err() {
+                eprintln!(
+                    "Could not restore the previous tunnel \"{name}\"; check {}",
+                    tunnel_file(name).display()
+                );
+            }
+        }
+    }
+}
+
+/// Takes the lock that keeps two setups from picking the same port; held
+/// until the process exits.
+#[cfg(unix)]
+fn lock_setup() -> Result<std::fs::File> {
+    use std::os::fd::AsRawFd as _;
+    let dir = crate::config::config_dir();
+    std::fs::create_dir_all(&dir)?;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("ssh-setup.lock"))?;
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let e = std::io::Error::last_os_error();
+        if e.kind() == std::io::ErrorKind::WouldBlock {
+            bail!("another ssh-setup is running");
+        }
+        return Err(e).context("locking ssh-setup.lock");
+    }
+    Ok(file)
+}
+
+#[cfg(not(unix))]
+fn lock_setup() -> Result<std::fs::File> {
+    bail!("ssh-setup needs macOS or Linux on this computer")
+}
+
+/// Whether every process listening, in `lsof -F c` (macOS) or `ss -ltnp`
+/// (Linux) output, is ssh.
+pub fn listeners_are_ssh(out: &str) -> bool {
+    let names: Vec<&str> = if out.lines().any(|l| l.starts_with('c')) && !out.contains("users:") {
+        out.lines().filter_map(|l| l.strip_prefix('c')).collect()
+    } else {
+        out.split("(\"")
+            .skip(1)
+            .filter_map(|r| r.split('"').next())
+            .collect()
+    };
+    !names.is_empty() && names.iter().all(|n| *n == "ssh")
+}
+
+/// Refuses to go on unless an ssh process is what listens on the port, so
+/// the key never goes to anything else.
+fn verify_listener_is_ssh(local: u16) -> Result<()> {
+    let (program, args): (&str, Vec<String>) = if cfg!(target_os = "macos") {
+        (
+            "lsof",
+            vec![
+                "-nP".into(),
+                format!("-iTCP:{local}"),
+                "-sTCP:LISTEN".into(),
+                "-Fc".into(),
+            ],
+        )
+    } else {
+        ("ss", vec!["-ltnp".into(), format!("sport = :{local}")])
+    };
+    let out = Command::new(program)
+        .args(&args)
+        .output()
+        .with_context(|| format!("running {program} to check who listens on 127.0.0.1:{local}"))?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    ensure!(
+        listeners_are_ssh(&text),
+        "could not confirm that ssh is what listens on 127.0.0.1:{local}; not sending the key"
+    );
+    Ok(())
+}
+
+/// Asks the server through the tunnel with the new key, retrying while the
+/// tunnel comes up or the remote server finishes starting.
+fn check_tunnel(local: u16, key: &str) -> Result<()> {
+    let mut verified = false;
+    for _ in 0..20 {
+        if verify_listener_is_ssh(local).is_ok() {
+            verified = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    if !verified {
+        verify_listener_is_ssh(local)?;
+    }
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .proxy(None)
+        .timeout_global(Some(Duration::from_secs(5)))
+        .build()
+        .into();
+    let mut last = String::new();
+    for _ in 0..20 {
+        match agent
+            .get(&format!("http://127.0.0.1:{local}/v1/tools"))
+            .header("Authorization", &format!("Bearer {key}"))
+            .call()
+        {
+            Ok(_) => return Ok(()),
+            Err(ureq::Error::StatusCode(c @ (401 | 403))) => {
+                bail!("the server through the tunnel rejected the new key ({c})")
+            }
+            Err(e) => last = e.to_string(),
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    bail!("the server did not answer through the tunnel on 127.0.0.1:{local}: {last}")
+}
+
+fn is_key(s: &str) -> bool {
+    s.strip_prefix("ocu_")
+        .is_some_and(|h| !h.is_empty() && h.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
+/// The SSH_AUTH_SOCK the tunnel's ssh gets from the service manager that
+/// runs it, which need not be this process's.
+fn service_agent_socket() -> Result<Option<String>> {
+    if cfg!(target_os = "macos") {
+        let out = Command::new("launchctl")
+            .args(["getenv", "SSH_AUTH_SOCK"])
+            .output()
+            .context("running launchctl")?;
+        let sock = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        return Ok(Some(sock).filter(|s| !s.is_empty()));
+    }
+    let out = Command::new("systemctl")
+        .args(["--user", "show-environment"])
+        .output()
+        .context("running systemctl")?;
+    ensure!(
+        out.status.success(),
+        "no systemd user manager here, and the tunnel runs as a user service"
+    );
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .find_map(|l| l.strip_prefix("SSH_AUTH_SOCK="))
+        .map(String::from))
+}
+
+/// Logs in the way the tunnel will: unattended, with the service manager's
+/// agent. A key that only this terminal can use then fails here, before the
+/// remote changes, rather than leaving a tunnel that never comes up.
+fn check_unattended_login(t: &Target) -> Result<()> {
+    let sock = service_agent_socket()?;
+    let mut cmd = Command::new(find_ssh()?);
+    cmd.args(ssh_args(t, Mode::Batch, &["true"]))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    match &sock {
+        Some(s) => cmd.env("SSH_AUTH_SOCK", s),
+        None => cmd.env_remove("SSH_AUTH_SOCK"),
+    };
+    let out = cmd.output().context("running ssh")?;
+    let (runner, fix) = if cfg!(target_os = "macos") {
+        ("a login item", "one loaded in the agent or keychain")
+    } else {
+        (
+            "a systemd user service",
+            "an agent made visible to services with `systemctl --user import-environment SSH_AUTH_SOCK`",
+        )
+    };
+    ensure!(
+        out.status.success(),
+        "the tunnel runs as {runner}, which could not log in to {} on its own{}. Use a key that needs no prompt: one without a passphrase (-i KEYFILE), or {fix}",
+        t.host,
+        detail(&String::from_utf8_lossy(&out.stderr))
+    );
+    Ok(())
+}
+
+/// What to do about a first login the app could not make, having no
+/// terminal for ssh's questions.
+fn login_hint(host: &str, stderr: &str) -> Option<String> {
+    if stderr.contains("Host key verification failed") || stderr.contains("host key is known") {
+        Some(format!(
+            "This computer does not know {host}'s host key yet. Run `ssh {host}` in a terminal once to check and accept it, then try again."
+        ))
+    } else if stderr.contains("Permission denied") {
+        Some("The key must log in without a prompt: use one without a passphrase, or one loaded in the agent or keychain.".into())
+    } else {
+        None
+    }
+}
+
+/// What a running setup reports as it goes.
+#[derive(Debug, Clone)]
+pub enum Note {
+    /// The step it is starting.
+    Step(String),
+    /// Something it found out.
+    Info(String),
+    Warning(String),
+}
+
+/// A finished setup: the hosts file at `hosts` reaches `name` at `url`.
+#[derive(Debug, Clone)]
+pub struct Done {
+    pub name: String,
+    pub url: String,
+    pub hosts: PathBuf,
