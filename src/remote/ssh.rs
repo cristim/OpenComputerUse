@@ -1110,3 +1110,403 @@ pub struct Done {
     pub name: String,
     pub url: String,
     pub hosts: PathBuf,
+}
+
+/// The remote already has a device of the setup's name, and replacing it
+/// was not asked for.
+#[derive(Debug)]
+pub struct NameTaken(pub String);
+
+impl std::fmt::Display for NameTaken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the remote already has a device named \"{}\". Replacing it gives it a new key, and whatever uses its current key stops working",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for NameTaken {}
+
+/// `opencomputeruse ssh-setup`.
+pub fn setup(args: &[String]) -> Result<()> {
+    ensure!(
+        cfg!(unix),
+        "ssh-setup needs macOS or Linux on this computer"
+    );
+    let o = parse_args(args)?;
+    let done = connect(&o, true, &mut |note| match note {
+        Note::Step(s) => println!("{s}..."),
+        Note::Info(s) => println!("{s}"),
+        Note::Warning(w) => eprintln!("Warning: {w}"),
+    })
+    .map_err(|e| match e.downcast_ref::<NameTaken>() {
+        Some(taken) => anyhow::anyhow!("{taken}. Pick another --name, or pass --replace"),
+        None => e,
+    })?;
+    println!(
+        "Done. {} is in {} at {}, through a tunnel that stays up ({}).",
+        done.name,
+        done.hosts.display(),
+        done.url,
+        if cfg!(target_os = "macos") {
+            "a LaunchAgent: it starts at login, not at boot"
+        } else {
+            "a systemd user unit; run `loginctl enable-linger` here to keep it across logouts"
+        }
+    );
+    println!("After the remote reboots, calls fail with resets until its server is back up (a minute or so).");
+    Ok(())
+}
+
+/// Sets up `o`. With `interactive`, the first connection may ask on this
+/// terminal (a new host key, a passphrase); without, as from the app,
+/// nothing may ask. Steps and warnings go to `note` as they happen.
+pub fn connect(o: &Options, interactive: bool, note: &mut dyn FnMut(Note)) -> Result<Done> {
+    ensure!(
+        cfg!(unix),
+        "ssh-setup needs macOS or Linux on this computer"
+    );
+    let _lock = lock_setup()?;
+    let target = Target::new(&o.host, o.key.as_deref())?;
+
+    note(Note::Step(if interactive {
+        format!("Connecting to {} (answer any prompts here)", o.host)
+    } else {
+        format!("Connecting to {}", o.host)
+    }));
+    let first = if interactive {
+        Mode::Interactive
+    } else {
+        Mode::Batch
+    };
+    let (ok, probe) = run_ssh_status(
+        &ssh_args(&target, first, &["uname", "-sm"]),
+        None,
+        interactive,
+        false,
+    )?;
+    if !ok {
+        match login_hint(&o.host, &probe.stderr) {
+            Some(hint) => bail!("connecting failed{}\n{hint}", detail(&probe.stderr)),
+            None => bail!("connecting failed{}", detail(&probe.stderr)),
+        }
+    }
+    note(Note::Info(format!(
+        "Remote: {}.",
+        parse_probe(&probe.stdout, o.use_installed)?
+    )));
+
+    note(Note::Step(
+        "Checking that the tunnel can log in on its own".into(),
+    ));
+    check_unattended_login(&target)?;
+
+    let dir = unit_dir();
+    let existing = if cfg!(target_os = "macos") {
+        existing_tunnels(&dir, LABEL_PREFIX, ".plist")
+    } else {
+        existing_tunnels(&dir, UNIT_PREFIX, ".service")
+    };
+    let local = pick_port(&o.name, &existing, |port| {
+        std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
+    })?;
+    let url = format!("http://127.0.0.1:{local}");
+
+    let batch = |remote: &[&str]| ssh_args(&target, Mode::Batch, remote);
+    let checked = if o.use_installed {
+        note(Note::Step(format!(
+            "Checking the opencomputeruse already on the remote (port {})",
+            o.remote_port
+        )));
+        let check = remote_script(&RemoteJob::Check {
+            port: o.remote_port,
+        })?;
+        let out = run_checked(
+            &batch(&["sh", "-s"]),
+            Some(&check),
+            interactive,
+            true,
+            "the remote check",
+        )?;
+        let c = parse_check(&out.stdout, &out.stderr, env!("CARGO_PKG_VERSION"))?;
+        for w in &c.warnings {
+            note(Note::Warning(w.clone()));
+        }
+        Some(c)
+    } else {
+        note(Note::Step(format!(
+            "Installing opencomputeruse {} on the remote",
+            env!("CARGO_PKG_VERSION")
+        )));
+        let install = remote_script(&RemoteJob::Install {
+            version: env!("CARGO_PKG_VERSION"),
+            port: REMOTE_PORT,
+        })?;
+        run_checked(
+            &batch(&["sh", "-s"]),
+            Some(&install),
+            interactive,
+            false,
+            "the remote install",
+        )?;
+        None
+    };
+    let bin = checked.as_ref().map(|c| c.bin.as_str());
+
+    note(Note::Step("Creating the device key".into()));
+    let add = remote_script(&RemoteJob::DeviceAdd {
+        bin,
+        name: &o.name,
+        url: &url,
+        replace: o.replace,
+    })?;
+    let (ok, added) = run_ssh_status(&batch(&["sh", "-s"]), Some(&add), interactive, true)?;
+    if !ok && added.stderr.contains("ocu-device: exists") {
+        return Err(NameTaken(o.name.clone()).into());
+    }
+    ensure!(
+        ok,
+        "creating the device key failed{}",
+        detail(&added.stderr)
+    );
+    let key = last_line(&added.stdout).to_string();
+    let regenerated = added.stderr.contains("ocu-device: regenerated");
+    if regenerated {
+        note(Note::Info(format!(
+            "The remote device \"{}\" has a new key; its old one no longer works.",
+            o.name
+        )));
+    }
+    let previous_tunnel = std::fs::read_to_string(tunnel_file(&o.name)).ok();
+
+    note(Note::Step("Starting the tunnel".into()));
+    let finish = || -> Result<PathBuf> {
+        ensure!(is_key(&key), "the remote did not return a key");
+        install_tunnel(&target, &o.name, local, o.remote_port)?;
+        check_tunnel(local, &key)?;
+        super::save_host_entry(&skill::named_host_entry(&o.name, &url, &key))
+    };
+    let hosts = match finish() {
+        Ok(path) => path,
+        Err(e) => {
+            undo_tunnel(&o.name, previous_tunnel.as_deref());
+            if regenerated {
+                note(Note::Warning(format!(
+                    "the remote device \"{}\" got a new key, so the old one in the hosts file no longer works",
+                    o.name
+                )));
+            } else {
+                let rm = remote_script(&RemoteJob::DeviceRemove { bin, name: &o.name })?;
+                let undone = run_checked(
+                    &batch(&["sh", "-s"]),
+                    Some(&rm),
+                    interactive,
+                    true,
+                    "removing the new device",
+                );
+                if let Err(e) = undone {
+                    note(Note::Warning(format!(
+                        "could not remove the new device \"{}\" on the remote: {e:#}",
+                        o.name
+                    )));
+                }
+            }
+            return Err(e.context("setup did not finish"));
+        }
+    };
+    Ok(Done {
+        name: o.name.clone(),
+        url,
+        hosts,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn target(key: Option<&str>) -> Target {
+        Target::new("me@box.example", key).unwrap()
+    }
+
+    #[test]
+    fn hosts_are_aliases_or_user_at_host_and_never_options() {
+        assert!(validate_host("oma").is_ok());
+        assert!(validate_host("box.example").is_ok());
+        assert!(validate_host("me@box.example").is_ok());
+        assert!(validate_host("me@10.0.0.2").is_ok());
+        for bad in [
+            "user@-oProxyCommand=x",
+            "-oProxyCommand=x@host",
+            "-me@host",
+            "-oma",
+            "oma extra",
+            "oma\n",
+            "oma;id",
+            "oma$(id)",
+            "me@host extra",
+            "me@ho;st",
+            "me@host$(id)",
+            "@host",
+            "me@",
+            "me@a@b",
+            "",
+        ] {
+            assert!(validate_host(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn names_are_plain() {
+        assert!(validate_name("work-box_1.lan").is_ok());
+        for bad in ["", "-x", ".x", "a b", "a/b", "a'b", &"x".repeat(41)] {
+            assert!(validate_name(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn key_paths_reject_what_breaks_units_and_plists() {
+        assert!(validate_path("/home/me/.ssh/id_ed25519").is_ok());
+        for bad in [
+            "id_ed25519",
+            "/home/me/my key",
+            "/home/me/100%",
+            "/home/me/$HOME",
+            "/home/me/a\"b",
+            "/home/me/a'b",
+            "/home/me/a\\b",
+            "/home/me/a`b",
+            "/home/me/<k>",
+            "/home/me/a&b",
+            "/home/me/a\nb",
+            "-i/etc",
+        ] {
+            assert!(validate_path(bad).is_err(), "{bad:?}");
+        }
+        assert!(Target::new("me@box", Some("/tmp/a b")).is_err());
+    }
+
+    #[test]
+    fn probe_output() {
+        assert!(parse_probe("Linux x86_64\n", false).is_ok());
+        assert!(parse_probe("Linux aarch64\n", false).is_ok());
+        let mac = parse_probe("Darwin arm64\n", false)
+            .unwrap_err()
+            .to_string();
+        assert!(mac.contains("macOS") && mac.contains("--use-installed"));
+        assert!(parse_probe("Linux riscv64\n", false).is_err());
+        assert!(parse_probe("", false).is_err());
+        assert!(parse_probe("", true).is_err());
+    }
+
+    #[test]
+    fn connecting_accepts_macos_and_any_linux() {
+        assert_eq!(parse_probe("Darwin arm64\n", true).unwrap(), "Darwin arm64");
+        assert_eq!(
+            parse_probe("Linux riscv64\n", true).unwrap(),
+            "Linux riscv64"
+        );
+        assert!(parse_probe("FreeBSD amd64\n", true).is_err());
+    }
+
+    #[test]
+    fn ssh_argv_puts_the_host_after_double_dash() {
+        let a = ssh_args(&target(Some("/k/id")), Mode::Batch, &["sh", "-s"]);
+        assert_eq!(
+            a,
+            [
+                "-o",
+                "ConnectTimeout=15",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "StrictHostKeyChecking=yes",
+                "-o",
+                "IdentitiesOnly=yes",
+                "-i",
+                "/k/id",
+                "--",
+                "me@box.example",
+                "sh",
+                "-s"
+            ]
+        );
+        let i = ssh_args(&target(None), Mode::Interactive, &["uname", "-sm"]);
+        assert!(!i
+            .iter()
+            .any(|w| w.contains("BatchMode") || w.contains("accept-new")));
+        assert_eq!(&i[i.len() - 4..], ["--", "me@box.example", "uname", "-sm"]);
+        let alias = Target::new("oma", None).unwrap();
+        let a = ssh_args(&alias, Mode::Batch, &["sh", "-s"]);
+        assert_eq!(&a[a.len() - 4..], ["--", "oma", "sh", "-s"]);
+        let tunnel = tunnel_args(&alias, 18642, 8642);
+        assert_eq!(&tunnel[tunnel.len() - 2..], ["--", "oma"]);
+    }
+
+    #[test]
+    fn tunnel_argv_never_weakens_host_checking() {
+        let a = tunnel_args(&target(Some("/k/id")), 18650, 8642);
+        let joined = a.join(" ");
+        assert!(joined.contains("-L 127.0.0.1:18650:127.0.0.1:8642"));
+        for want in [
+            "BatchMode=yes",
+            "ExitOnForwardFailure=yes",
+            "ServerAliveInterval=30",
+            "StrictHostKeyChecking=yes",
+            "-i /k/id",
+        ] {
+            assert!(joined.contains(want), "{want}");
+        }
+        assert!(!joined.contains("StrictHostKeyChecking=no") && !joined.contains("accept-new"));
+        assert_eq!(&a[a.len() - 2..], ["--", "me@box.example"]);
+    }
+
+    fn sh_syntax_ok(script: &str) -> bool {
+        let mut child = Command::new("sh")
+            .arg("-n")
+            .stdin(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(script.as_bytes())
+            .unwrap();
+        child.wait().unwrap().success()
+    }
+
+    #[test]
+    fn remote_scripts_parse_as_sh() {
+        let jobs = [
+            RemoteJob::Install {
+                version: "0.6.0",
+                port: 8642,
+            },
+            RemoteJob::Check { port: 8642 },
+            RemoteJob::DeviceAdd {
+                bin: None,
+                name: "box-1",
+                url: "http://127.0.0.1:18642",
+                replace: false,
+            },
+            RemoteJob::DeviceAdd {
+                bin: Some("/Users/me/My Apps/it's/opencomputeruse"),
+                name: "box-1",
+                url: "http://127.0.0.1:18642",
+                replace: false,
+            },
+            RemoteJob::DeviceRemove {
+                bin: Some("/opt/ocu"),
+                name: "box-1",
+            },
+        ];
+        for job in &jobs {
+            let s = remote_script(job).unwrap();
+            assert!(sh_syntax_ok(&s), "{s}");
+        }
+    }
+
