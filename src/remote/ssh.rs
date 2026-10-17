@@ -1510,3 +1510,403 @@ mod tests {
         }
     }
 
+    #[test]
+    fn script_values_are_quoted_and_validated() {
+        let s = remote_script(&RemoteJob::DeviceAdd {
+            bin: None,
+            name: "n",
+            url: "http://127.0.0.1:1",
+            replace: false,
+        })
+        .unwrap();
+        assert!(s.starts_with("OCU_NAME='n'\nOCU_URL='http://127.0.0.1:1'\nOCU_REPLACE=''\n"));
+        assert!(remote_script(&RemoteJob::DeviceAdd {
+            bin: None,
+            name: "n; id",
+            url: "http://127.0.0.1:1",
+            replace: false,
+        })
+        .is_err());
+        assert!(remote_script(&RemoteJob::DeviceAdd {
+            bin: None,
+            name: "n",
+            url: "http://evil:1",
+            replace: false,
+        })
+        .is_err());
+        assert!(remote_script(&RemoteJob::DeviceAdd {
+            bin: None,
+            name: "n",
+            url: "http://127.0.0.1:1';id",
+            replace: false,
+        })
+        .is_err());
+        assert!(remote_script(&RemoteJob::Install {
+            version: "1;id",
+            port: 1
+        })
+        .is_err());
+        assert!(remote_script(&RemoteJob::DeviceRemove {
+            bin: None,
+            name: "$(id)"
+        })
+        .is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sh_quote_round_trips() {
+        for v in ["plain", "a b", "it's", "$HOME `id` \"q\" \\ ;"] {
+            let out = Command::new("sh")
+                .args(["-c", &format!("printf %s {}", sh_quote(v))])
+                .output()
+                .unwrap();
+            assert_eq!(String::from_utf8_lossy(&out.stdout), v);
+        }
+    }
+
+    #[test]
+    fn systemd_unit_text() {
+        let args = tunnel_args(&target(Some("/k/id")), 18650, 8642);
+        let unit = tunnel_unit("box", "me@box.example", "/usr/bin/ssh", &args).unwrap();
+        for want in [
+            "Restart=always\n",
+            "RestartSec=5\n",
+            "StartLimitIntervalSec=0\n",
+            "WantedBy=default.target\n",
+            "ExecStart=\"/usr/bin/ssh\" \"-N\" \"-L\" \"127.0.0.1:18650:127.0.0.1:8642\"",
+            "\"--\" \"me@box.example\"\n",
+        ] {
+            assert!(unit.contains(want), "{want}\n{unit}");
+        }
+        assert!(!unit.contains("network-online"));
+        assert_eq!(systemd_quote(r#"a"b\c%d$e"#), r#""a\"b\\c%%d$$e""#);
+        assert!(tunnel_unit("bad name", "h", "/usr/bin/ssh", &[]).is_err());
+        assert!(tunnel_unit("n", "h", "ssh", &[]).is_err());
+    }
+
+    #[test]
+    fn plist_text() {
+        let args = tunnel_args(&target(Some("/k/id")), 18650, 8642);
+        let plist = tunnel_plist("box", "/usr/bin/ssh", &args).unwrap();
+        for want in [
+            "<string>com.infrawrench.opencomputeruse.tunnel.box</string>",
+            "<string>/usr/bin/ssh</string>",
+            "<string>127.0.0.1:18650:127.0.0.1:8642</string>",
+            "<key>KeepAlive</key>\n\t<true/>",
+            "<key>RunAtLoad</key>\n\t<true/>",
+            "<key>ThrottleInterval</key>\n\t<integer>10</integer>",
+        ] {
+            assert!(plist.contains(want), "{want}\n{plist}");
+        }
+        let escaped = tunnel_plist("box", "/usr/bin/ssh", &["a&b<c>".to_string()]).unwrap();
+        assert!(escaped.contains("<string>a&amp;b&lt;c&gt;</string>"));
+    }
+
+    #[test]
+    fn ports_are_read_back_from_units_and_plists() {
+        let args = tunnel_args(&target(None), 18661, 8642);
+        let unit = tunnel_unit("a", "me@box.example", "/usr/bin/ssh", &args).unwrap();
+        let plist = tunnel_plist("a", "/usr/bin/ssh", &args).unwrap();
+        assert_eq!(tunnel_port(&unit), Some(18661));
+        assert_eq!(tunnel_port(&plist), Some(18661));
+        assert_eq!(tunnel_port("nothing here"), None);
+    }
+
+    #[test]
+    fn existing_tunnels_are_found_by_file_name() {
+        let dir = std::env::temp_dir().join(format!("ocu-tunnels-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let args = tunnel_args(&target(None), 18643, 8642);
+        std::fs::write(
+            dir.join("ocu-tunnel-one.service"),
+            tunnel_unit("one", "me@h", "/usr/bin/ssh", &args).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(dir.join("other.service"), "x").unwrap();
+        assert_eq!(
+            existing_tunnels(&dir, UNIT_PREFIX, ".service"),
+            [("one".to_string(), 18643)]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(existing_tunnels(&dir, UNIT_PREFIX, ".service").is_empty());
+    }
+
+    #[test]
+    fn port_choice() {
+        let used = [("a".to_string(), 18642), ("b".to_string(), 18643)];
+        assert_eq!(pick_port("new", &[], |_| true).unwrap(), 18642);
+        assert_eq!(pick_port("new", &used, |_| true).unwrap(), 18644);
+        assert_eq!(pick_port("new", &used, |p| p != 18644).unwrap(), 18645);
+        assert_eq!(pick_port("b", &used, |_| false).unwrap(), 18643);
+        assert!(pick_port("new", &[], |_| false).is_err());
+    }
+
+    #[test]
+    fn arguments() {
+        let s = |a: &[&str]| a.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let p = parse_args(&s(&["me@box", "--name", "box"])).unwrap();
+        assert_eq!(
+            (p.host.as_str(), p.name.as_str(), p.key),
+            ("me@box", "box", None)
+        );
+        let p = parse_args(&s(&["oma", "--name", "box"])).unwrap();
+        assert_eq!(p.host, "oma");
+        assert!(!p.replace);
+        assert!(
+            parse_args(&s(&["oma", "--name", "box", "--replace"]))
+                .unwrap()
+                .replace
+        );
+        assert!(parse_args(&s(&["me@box"])).is_err());
+        assert!(parse_args(&s(&["--name", "x"])).is_err());
+        assert!(parse_args(&s(&["-oProxyCommand=x", "--name", "x"])).is_err());
+        assert!(parse_args(&s(&["user@-oProxyCommand=x", "--name", "x"])).is_err());
+        assert!(parse_args(&s(&["me@box", "--name", "x", "-i", "/no/such key"])).is_err());
+    }
+
+    #[test]
+    fn banners_before_output_are_skipped() {
+        assert_eq!(last_line("Welcome\n\nocu_ab12\n\n"), "ocu_ab12");
+        assert_eq!(last_line(""), "");
+        assert!(parse_probe("Last login: x\nLinux x86_64\n", false).is_ok());
+    }
+
+    #[test]
+    fn only_ssh_may_own_the_tunnel_port() {
+        assert!(listeners_are_ssh("p42\ncssh\n"));
+        assert!(!listeners_are_ssh("p42\ncnode\n"));
+        assert!(!listeners_are_ssh("p42\ncssh\np43\ncnode\n"));
+        assert!(!listeners_are_ssh(""));
+        let ss = "State Recv-Q Send-Q Local Address:Port Peer\nLISTEN 0 128 127.0.0.1:18642 0.0.0.0:* users:((\"ssh\",pid=9,fd=5))\n";
+        assert!(listeners_are_ssh(ss));
+        assert!(!listeners_are_ssh(&ss.replace("\"ssh\"", "\"python3\"")));
+        assert!(!listeners_are_ssh(
+            "LISTEN 0 128 127.0.0.1:18642 0.0.0.0:*\n"
+        ));
+        let shared = "LISTEN 0 128 127.0.0.1:18642 0.0.0.0:* users:((\"ssh\",pid=1,fd=3),(\"python3\",pid=2,fd=3))\n";
+        assert!(!listeners_are_ssh(shared));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_unusable_ssh_on_path_is_an_error() {
+        let base = std::env::temp_dir().join(format!("ocu-path-{}", std::process::id()));
+        let (good, spaced) = (base.join("bin"), base.join("a b"));
+        for d in [&good, &spaced] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::write(d.join("ssh"), "").unwrap();
+        }
+        assert!(ssh_from_path(spaced.as_os_str())
+            .unwrap_err()
+            .to_string()
+            .contains("a b"));
+        assert_eq!(
+            ssh_from_path(good.as_os_str()).unwrap(),
+            good.join("ssh").to_string_lossy()
+        );
+        assert_eq!(
+            ssh_from_path(std::ffi::OsStr::new("/nonexistent")).unwrap(),
+            "/usr/bin/ssh"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn proc_net_tcp_addresses_are_classified() {
+        let line =
+            |ip: &str, st: &str, port: &str| format!("0: {ip}:{port} 00000000:0000 {st} 0:0\n");
+        let input = [
+            line("0100007F", "0A", "21C2"),
+            line("00000000000000000000000001000000", "0A", "21C2"),
+            line("0000000000000000FFFF00000100007F", "0A", "21C2"),
+            line("00000000", "0A", "21C2"),
+            line("00000000000000000000000000000000", "0A", "21C2"),
+            line("0500000A", "0A", "21C2"),
+            line("0000000000000000FFFF000000000000", "0A", "21C2"),
+            line("0500000A", "01", "21C2"),
+            line("0500000A", "0A", "0050"),
+        ]
+        .concat();
+        let out = Command::new("awk")
+            .args(["-v", "hex=21C2", "-v", "port=8642", proc_awk!()])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .and_then(|mut c| {
+                c.stdin.take().unwrap().write_all(input.as_bytes())?;
+                c.wait_with_output()
+            })
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "127.0.0.1:8642\n[::1]:8642\n127.0.0.1:8642\n0.0.0.0:8642\n0.0.0.0:8642\nother:8642\nother:8642\n"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn exposure_check_flags_any_other_listener() {
+        let script = remote_script(&RemoteJob::Install {
+            version: "0.6.0",
+            port: 8642,
+        })
+        .unwrap();
+        let check = script.lines().find(|l| l.starts_with("bad=")).unwrap();
+        for (listeners, exposed) in [
+            ("127.0.0.1:8642", false),
+            ("127.0.0.1:8642\n10.0.0.5:8642", true),
+            ("127.0.0.1:8642\n[::ffff:0.0.0.0]:8642", true),
+            ("127.0.0.1:8642\n*:8642", true),
+            ("127.0.0.1:8642\n0.0.0.0:80", false),
+            ("127.0.0.1:8642\n[::1]:8642", true),
+        ] {
+            let out = Command::new("sh")
+                .args([
+                    "-c",
+                    &format!("OCU_PORT=8642; out=$1; {check}; printf %s \"$bad\""),
+                ])
+                .arg("sh")
+                .arg(listeners)
+                .output()
+                .unwrap();
+            assert_eq!(!out.stdout.is_empty(), exposed, "{listeners}");
+        }
+    }
+
+    #[test]
+    fn connect_flags() {
+        let s = |a: &[&str]| a.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let base = ["me@box", "--name", "box"];
+        let with = |extra: &[&str]| s(&[&base[..], extra].concat());
+        let p = parse_args(&with(&[])).unwrap();
+        assert_eq!((p.use_installed, p.remote_port), (false, REMOTE_PORT));
+        let p = parse_args(&with(&["--use-installed"])).unwrap();
+        assert_eq!((p.use_installed, p.remote_port), (true, REMOTE_PORT));
+        let p = parse_args(&with(&["--use-installed", "--remote-port", "9000"])).unwrap();
+        assert_eq!(p.remote_port, 9000);
+        let p = parse_args(&with(&["--remote-port", "65535", "--use-installed"])).unwrap();
+        assert_eq!(p.remote_port, 65535);
+        for bad in ["0", "65536", "-1", "x", ""] {
+            assert!(
+                parse_args(&with(&["--use-installed", "--remote-port", bad])).is_err(),
+                "{bad}"
+            );
+        }
+        assert!(parse_args(&with(&["--use-installed", "--remote-port"])).is_err());
+        assert!(parse_args(&with(&["--remote-port", "9000"])).is_err());
+    }
+
+    #[test]
+    fn tunnel_forwards_to_the_remote_port() {
+        let a = tunnel_args(&target(None), 18650, 9000);
+        assert!(a.contains(&"127.0.0.1:18650:127.0.0.1:9000".to_string()));
+        let unit = tunnel_unit("box", "me@box.example", "/usr/bin/ssh", &a).unwrap();
+        assert!(unit.contains("\"127.0.0.1:18650:127.0.0.1:9000\""));
+        assert_eq!(tunnel_port(&unit), Some(18650));
+    }
+
+    #[test]
+    fn remote_bin_must_be_one_absolute_line() {
+        assert!(validate_remote_bin("/Users/me/My Apps/opencomputeruse").is_ok());
+        for bad in ["", "opencomputeruse", "./x", "/a\nb", "/a\rb", "/a\u{0}b"] {
+            assert!(validate_remote_bin(bad).is_err(), "{bad:?}");
+            assert!(
+                remote_script(&RemoteJob::DeviceAdd {
+                    bin: Some(bad),
+                    name: "n",
+                    url: "http://127.0.0.1:1",
+                    replace: false,
+                })
+                .is_err(),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn check_output_is_read_from_both_streams() {
+        let err = "ocu-version: opencomputeruse 1.2.3\nocu-setup: warning: exposed\n";
+        let c = parse_check("banner\n/opt/ocu\n", err, "1.2.3").unwrap();
+        assert_eq!(
+            c,
+            Checked {
+                bin: "/opt/ocu".into(),
+                warnings: vec!["exposed".into()]
+            }
+        );
+        let c = parse_check("/opt/ocu\n", err, "1.2.4").unwrap();
+        assert_eq!(c.warnings.len(), 2);
+        assert!(c.warnings[1].contains("1.2.3") && c.warnings[1].contains("1.2.4"));
+        assert!(parse_check("relative\n", err, "1.2.3").is_err());
+        assert!(parse_check("", err, "1.2.3").is_err());
+    }
+
+    /// A temp directory laid out like a remote host: a fake HOME and a first
+    /// PATH entry holding fake commands, so nothing real is consulted.
+    #[cfg(unix)]
+    struct Fake {
+        dir: PathBuf,
+        home: PathBuf,
+        bins: PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl Fake {
+        fn new(label: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("ocu-fake-{label}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            Self {
+                home: dir.join("home"),
+                bins: dir.join("bin"),
+                dir,
+            }
+        }
+
+        fn exe(&self, path: &Path, body: &str) {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        fn bin(&self, name: &str) -> PathBuf {
+            self.bins.join(name)
+        }
+
+        /// A fake opencomputeruse on PATH whose `device` runs `device`.
+        fn ocu(&self, device: &str) {
+            self.exe(
+                &self.bin("opencomputeruse"),
+                &format!(
+                    "case \"$1\" in --version) echo 'opencomputeruse 9.9.9' ;; device) {device} ;; esac"
+                ),
+            );
+        }
+
+        /// Fake `uname -s` and `ss -ltn`, whose rows are `listeners`.
+        fn linux(&self, listeners: &[&str]) {
+            self.exe(&self.bin("uname"), "echo Linux");
+            let rows: String = listeners
+                .iter()
+                .map(|a| format!("LISTEN 0 128 {a} 0.0.0.0:*\n"))
+                .collect();
+            std::fs::write(
+                self.dir.join("ss.txt"),
+                format!("State Recv-Q Send-Q Local Address:Port Peer Address:Port\n{rows}"),
+            )
+            .unwrap();
+            self.exe(
+                &self.bin("ss"),
+                &format!("cat '{}'", self.dir.join("ss.txt").display()),
+            );
+        }
+
+        /// Fake `uname -s` and `lsof -Fn`, which lists `names`.
+        fn mac(&self, names: &[&str]) {
+            self.exe(&self.bin("uname"), "echo Darwin");
+            let rows: String = names.iter().map(|n| format!("p1\\nn{n}\\n")).collect();
+            self.exe(&self.bin("lsof"), &format!("printf '{rows}'"));
+        }
+
+        /// Runs `job` as the remote would, as `sh -s` with the fake HOME and
