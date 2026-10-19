@@ -1,15 +1,22 @@
 //! A live view for backends with no display of their own to watch (Windows,
-//! macOS): the session's own windows and screenshots, polled, and a
-//! watcher's input turned into the session's actions. Slower than a display
-//! server's frames, but it works wherever a session can be screenshotted and
-//! driven.
+//! macOS): the session's own windows, pictures streamed by the backend's
+//! [`Capturer`] where it has one and its screenshots, polled, where not, and
+//! a watcher's input turned into the session's actions.
+//!
+//! A streamed picture never takes the session's lock, and nor do the
+//! window list and liveness while an action holds it, so a person watching
+//! neither waits for the agent nor slows it down.
 
+use std::any::Any;
+use std::collections::HashMap;
 use std::io::Cursor;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, TryLockError, Weak};
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Result};
 
-use crate::backend::{Session, Viewer};
+use crate::backend::{pick_window, Session, Viewer};
 use crate::image::Order;
 use crate::types::{Action, Frame, MouseButton, ViewInput, WindowInfo};
 
@@ -19,17 +26,160 @@ type Shared = Mutex<Box<dyn Session>>;
 /// be a click rather than a drag.
 const CLICK_SLOP: f64 = 3.0;
 
+/// How long a new stream gets to deliver its first picture before a
+/// screenshot stands in for it.
+const FIRST_FRAME: Duration = Duration::from_millis(500);
+
+/// How long after a window's stream would not start before trying again.
+const RETRY: Duration = Duration::from_secs(10);
+
+/// How long a window's stream runs with no one looking at it.
+const UNWATCHED: Duration = Duration::from_secs(10);
+
+/// How often a polled view looks again.
+const POLL: Duration = Duration::from_millis(100);
+
+/// Streams windows' pictures as they change: ScreenCaptureKit's `SCStream`
+/// on macOS, `Windows.Graphics.Capture` on Windows.
+pub trait Capturer: Send + Sync {
+    /// Starts capturing `window` at its size, delivering into the returned
+    /// stream's [`Latest`] until it is dropped.
+    fn stream(&self, window: &WindowInfo) -> Result<Stream>;
+}
+
+/// One window's running capture.
+pub struct Stream {
+    frames: Arc<Latest>,
+    /// Whatever keeps the capture going; dropping it stops the capture.
+    _running: Box<dyn Any + Send + Sync>,
+}
+
+impl Stream {
+    pub fn new(frames: Arc<Latest>, running: impl Any + Send + Sync) -> Self {
+        Self {
+            frames,
+            _running: Box::new(running),
+        }
+    }
+}
+
+/// The newest picture a capture has delivered, and how many it has.
+#[derive(Default)]
+pub struct Latest {
+    frame: Mutex<Option<Frame>>,
+    arrived: Condvar,
+    count: AtomicU64,
+    stopped: AtomicBool,
+}
+
+impl Latest {
+    pub fn new() -> Arc<Self> {
+        Arc::default()
+    }
+
+    /// A new picture, from the capture's own thread. One the same as the
+    /// last is dropped: captures may deliver a still window over and over,
+    /// and the view sends whenever the count goes up.
+    pub fn push(&self, frame: Frame) {
+        let mut last = self.frame.lock().unwrap();
+        let same = last.as_ref().is_some_and(|l| {
+            (l.window_id, l.width, l.height, l.stride, l.order)
+                == (
+                    frame.window_id,
+                    frame.width,
+                    frame.height,
+                    frame.stride,
+                    frame.order,
+                )
+                && l.data == frame.data
+        });
+        if same {
+            return;
+        }
+        *last = Some(frame);
+        self.count.fetch_add(1, Ordering::Release);
+        self.arrived.notify_all();
+    }
+
+    /// The capture ended (its window closed, or it failed): the view goes
+    /// back to screenshots.
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+        self.arrived.notify_all();
+    }
+
+    pub fn count(&self) -> u64 {
+        self.count.load(Ordering::Acquire)
+    }
+
+    pub fn is_running(&self) -> bool {
+        !self.stopped.load(Ordering::Acquire)
+    }
+
+    /// The newest picture, waiting up to `wait` for a first one.
+    fn latest(&self, wait: Duration) -> Option<Frame> {
+        let deadline = Instant::now() + wait;
+        let mut frame = self.frame.lock().unwrap();
+        while frame.is_none() && self.is_running() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            frame = self.arrived.wait_timeout(frame, left).unwrap().0;
+        }
+        frame.clone()
+    }
+}
+
+/// A window's stream, what it was started for, and when it was last looked
+/// at.
+struct Watched {
+    window: WindowInfo,
+    stream: Stream,
+    used: Instant,
+}
+
+/// The streams of the windows being watched.
+#[derive(Default)]
+struct Live {
+    streams: HashMap<u64, Watched>,
+    /// Goes up with each new stream, so generations never repeat.
+    epoch: u64,
+    /// Windows whose streams would not start, and when.
+    failed: HashMap<u64, Instant>,
+    /// When a picture last had to be a screenshot.
+    polled: Option<Instant>,
+}
+
+/// What the session last said, for when an action holds its lock.
+struct Seen {
+    windows: Vec<WindowInfo>,
+    alive: bool,
+}
+
 pub struct ScreenshotViewer {
     /// Weak, so the view doesn't keep a session going after it ends.
     session: Weak<Shared>,
+    capturer: Option<Arc<dyn Capturer>>,
+    live: Mutex<Live>,
+    seen: Mutex<Seen>,
     state: Mutex<State>,
+    started: Instant,
 }
 
 impl ScreenshotViewer {
-    pub fn watching(session: &Arc<Shared>) -> Arc<dyn Viewer> {
+    /// Watches `session`, streaming through `capturer` when there is one.
+    pub fn watching(session: &Arc<Shared>, capturer: Option<Arc<dyn Capturer>>) -> Arc<dyn Viewer> {
         Arc::new(Self {
             session: Arc::downgrade(session),
+            capturer,
+            live: Mutex::default(),
+            seen: Mutex::new(Seen {
+                windows: Vec::new(),
+                alive: true,
+            }),
             state: Mutex::new(State::default()),
+            started: Instant::now(),
         })
     }
 
@@ -41,14 +191,91 @@ impl ScreenshotViewer {
         let mut session = session.lock().unwrap();
         f(&mut **session)
     }
-}
 
-impl Viewer for ScreenshotViewer {
-    fn windows(&self) -> Result<Vec<WindowInfo>> {
-        self.with(|s| s.windows())
+    /// `f` on the session if no one else holds it, else `None`.
+    fn try_with<R>(&self, f: impl FnOnce(&mut dyn Session) -> Result<R>) -> Option<Result<R>> {
+        let Some(session) = self.session.upgrade() else {
+            return Some(Err(anyhow!("the session has ended")));
+        };
+        let mut session = match session.try_lock() {
+            Ok(s) => s,
+            Err(TryLockError::WouldBlock) => return None,
+            Err(TryLockError::Poisoned(_)) => {
+                return Some(Err(anyhow!("the session failed mid-action")))
+            }
+        };
+        Some(f(&mut **session))
     }
 
-    fn frame(&self, window: Option<u64>) -> Result<Frame> {
+    fn list(&self) -> Result<Vec<WindowInfo>> {
+        let windows = self.with(|s| s.windows())?;
+        self.seen.lock().unwrap().windows = windows.clone();
+        Ok(windows)
+    }
+
+    /// The window a picture of `window` is of, as last listed.
+    fn target(&self, window: Option<u64>) -> Result<WindowInfo> {
+        let known = pick_window(&self.seen.lock().unwrap().windows, window)
+            .ok()
+            .cloned();
+        match known {
+            Some(w) => Ok(w),
+            None => pick_window(&self.list()?, window).cloned(),
+        }
+    }
+
+    /// The newest streamed picture of `target`, starting its stream if it
+    /// has none (or one at another size); `None` to take a screenshot.
+    fn streamed(&self, target: &WindowInfo) -> Option<Frame> {
+        let capturer = self.capturer.as_ref()?;
+        let mut live = self.live.lock().unwrap();
+        live.streams
+            .retain(|&id, w| id == target.id || w.used.elapsed() < UNWATCHED);
+        let current = live
+            .streams
+            .get(&target.id)
+            .is_some_and(|w| same_size(&w.window, target) && w.stream.frames.is_running());
+        if !current {
+            if live
+                .failed
+                .get(&target.id)
+                .is_some_and(|at| at.elapsed() < RETRY)
+            {
+                return None;
+            }
+            // The old capture stops before the new one starts.
+            live.streams.remove(&target.id);
+            match capturer.stream(target) {
+                Ok(stream) => {
+                    live.streams.insert(
+                        target.id,
+                        Watched {
+                            window: target.clone(),
+                            stream,
+                            used: Instant::now(),
+                        },
+                    );
+                    live.epoch += 1;
+                    live.failed.remove(&target.id);
+                }
+                Err(e) => {
+                    log::warn!(
+                        "can't stream window {}; polling its screenshots: {e:#}",
+                        target.id
+                    );
+                    live.failed.insert(target.id, Instant::now());
+                    return None;
+                }
+            }
+        }
+        let watched = live.streams.get_mut(&target.id)?;
+        watched.used = Instant::now();
+        let frames = watched.stream.frames.clone();
+        drop(live);
+        frames.latest(FIRST_FRAME)
+    }
+
+    fn screenshot(&self, window: Option<u64>) -> Result<Frame> {
         let shot = self.with(|s| s.screenshot(window))?;
         let (width, height, data) = rgba(&shot.png)?;
         Ok(Frame {
@@ -60,6 +287,43 @@ impl Viewer for ScreenshotViewer {
             order: Order::Rgba,
         })
     }
+}
+
+/// Whether two listings of a window are the same size, to the pixel.
+fn same_size(a: &WindowInfo, b: &WindowInfo) -> bool {
+    a.frame.width.round() == b.frame.width.round()
+        && a.frame.height.round() == b.frame.height.round()
+}
+
+impl Viewer for ScreenshotViewer {
+    /// Mid-action, the windows as they were before it.
+    fn windows(&self) -> Result<Vec<WindowInfo>> {
+        let busy_with = {
+            let seen = self.seen.lock().unwrap();
+            (!seen.windows.is_empty()).then(|| seen.windows.clone())
+        };
+        let Some(before) = busy_with else {
+            return self.list();
+        };
+        match self.try_with(|s| s.windows()) {
+            Some(windows) => {
+                let windows = windows?;
+                self.seen.lock().unwrap().windows = windows.clone();
+                Ok(windows)
+            }
+            None => Ok(before),
+        }
+    }
+
+    fn frame(&self, window: Option<u64>) -> Result<Frame> {
+        if self.capturer.is_some() {
+            if let Some(frame) = self.streamed(&self.target(window)?) {
+                return Ok(frame);
+            }
+            self.live.lock().unwrap().polled = Some(Instant::now());
+        }
+        self.screenshot(window)
+    }
 
     fn input(&self, window: Option<u64>, input: &ViewInput) -> Result<()> {
         let actions = self.state.lock().unwrap().actions(input);
@@ -69,8 +333,30 @@ impl Viewer for ScreenshotViewer {
         Ok(())
     }
 
+    /// With a capturer, the streams' pictures counted, plus a tick every
+    /// [`POLL`] while some picture had to be a screenshot, so a view polls
+    /// only while it has to.
+    fn generation(&self) -> Option<u64> {
+        self.capturer.as_ref()?;
+        let live = self.live.lock().unwrap();
+        let pictures: u64 = live.streams.values().map(|w| w.stream.frames.count()).sum();
+        let ticks = match live.polled {
+            Some(at) if at.elapsed() < Duration::from_secs(1) => {
+                1 << 31 | (self.started.elapsed().as_millis() / POLL.as_millis()) as u64
+            }
+            _ => 0,
+        };
+        Some((live.epoch << 32) + (pictures & 0x7fff_ffff) + ticks)
+    }
+
+    /// Mid-action, alive: a session's actions end with it.
     fn is_alive(&self) -> bool {
-        self.with(|s| Ok(s.is_alive())).unwrap_or(false)
+        match self.try_with(|s| Ok(s.is_alive())) {
+            Some(alive) => {
+                let alive = alive.unwrap_or(false);
+                self.seen.lock().unwrap().alive = alive;
+                alive
+            }
     }
 }
 
