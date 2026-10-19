@@ -357,6 +357,8 @@ impl Viewer for ScreenshotViewer {
                 self.seen.lock().unwrap().alive = alive;
                 alive
             }
+            None => self.session.strong_count() > 0 && self.seen.lock().unwrap().alive,
+        }
     }
 }
 
@@ -631,5 +633,258 @@ mod tests {
         let (w, h, data) = rgba(&png).unwrap();
         assert_eq!((w, h), (2, 2));
         assert_eq!(&data[..8], &[1, 2, 3, 255, 4, 5, 6, 255]);
+    }
+
+    mod streaming {
+        use super::super::*;
+        use crate::backend::Description;
+        use crate::types::{Rect, Screenshot};
+        use std::sync::mpsc;
+
+        fn window(id: u64, width: f64) -> WindowInfo {
+            WindowInfo {
+                id,
+                title: format!("window {id}"),
+                frame: Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width,
+                    height: 20.0,
+                },
+                on_screen: true,
+            }
+        }
+
+        /// A session whose windows the test sets, counting its screenshots.
+        struct Fake {
+            windows: Arc<Mutex<Vec<WindowInfo>>>,
+            shots: Arc<AtomicU64>,
+        }
+
+        impl Session for Fake {
+            fn describe(&self) -> Description {
+                Description::default()
+            }
+            fn windows(&mut self) -> Result<Vec<WindowInfo>> {
+                Ok(self.windows.lock().unwrap().clone())
+            }
+            fn screenshot(&mut self, window: Option<u64>) -> Result<crate::types::Screenshot> {
+                self.shots.fetch_add(1, Ordering::Relaxed);
+                let png = crate::image::encode_png(1, 1, 4, &[9, 9, 9, 0], Order::Rgba)?;
+                Ok(Screenshot {
+                    window_id: window,
+                    width: 1,
+                    height: 1,
+                    png,
+                })
+            }
+            fn perform(&mut self, _: Option<u64>, _: &Action) -> Result<()> {
+                Ok(())
+            }
+            fn is_alive(&mut self) -> bool {
+                true
+            }
+            fn close(&mut self) {}
+        }
+
+        /// Hands out streams the test pushes pictures into, or refuses.
+        #[derive(Default)]
+        struct Streams {
+            started: Mutex<Vec<(WindowInfo, Arc<Latest>)>>,
+            refuse: AtomicBool,
+        }
+
+        impl Capturer for Streams {
+            fn stream(&self, window: &WindowInfo) -> Result<Stream> {
+                if self.refuse.load(Ordering::Relaxed) {
+                    bail!("no capture here");
+                }
+                let latest = Latest::new();
+                self.started
+                    .lock()
+                    .unwrap()
+                    .push((window.clone(), latest.clone()));
+                Ok(Stream::new(latest, ()))
+            }
+        }
+
+        impl Streams {
+            fn latest(&self) -> Arc<Latest> {
+                self.started.lock().unwrap().last().unwrap().1.clone()
+            }
+            fn count(&self) -> usize {
+                self.started.lock().unwrap().len()
+            }
+        }
+
+        fn picture(window_id: u64, shade: u8) -> Frame {
+            Frame {
+                window_id,
+                width: 1,
+                height: 1,
+                stride: 4,
+                data: vec![shade, shade, shade, 255],
+                order: Order::Bgra,
+            }
+        }
+
+        struct Rig {
+            session: Arc<Shared>,
+            windows: Arc<Mutex<Vec<WindowInfo>>>,
+            shots: Arc<AtomicU64>,
+            streams: Arc<Streams>,
+            viewer: Arc<dyn Viewer>,
+        }
+
+        fn rig(capture: bool) -> Rig {
+            let windows = Arc::new(Mutex::new(vec![window(1, 30.0), window(2, 40.0)]));
+            let shots = Arc::new(AtomicU64::new(0));
+            let session: Arc<Shared> = Arc::new(Mutex::new(Box::new(Fake {
+                windows: windows.clone(),
+                shots: shots.clone(),
+            })));
+            let streams = Arc::new(Streams::default());
+            let capturer = capture.then(|| streams.clone() as Arc<dyn Capturer>);
+            let viewer = ScreenshotViewer::watching(&session, capturer);
+            Rig {
+                session,
+                windows,
+                shots,
+                streams,
+                viewer,
+            }
+        }
+
+        /// Runs `f` on another thread, failing if it takes over two seconds
+        /// (it is waiting on a lock it should not need).
+        fn promptly<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> R {
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(f());
+            });
+            rx.recv_timeout(Duration::from_secs(2))
+                .expect("waited on the session's lock")
+        }
+
+        #[test]
+        fn without_a_capturer_the_view_polls() {
+            let rig = rig(false);
+            assert_eq!(rig.viewer.generation(), None);
+            let frame = rig.viewer.frame(None).unwrap();
+            assert_eq!(
+                (frame.order, &frame.data[..]),
+                (Order::Rgba, &[9, 9, 9, 255][..])
+            );
+            assert_eq!(rig.shots.load(Ordering::Relaxed), 1);
+        }
+
+        #[test]
+        fn streamed_pictures_count_up_the_generation() {
+            let rig = rig(true);
+            let streams = rig.streams.clone();
+            std::thread::spawn(move || {
+                // The first picture comes a moment after the stream starts.
+                while streams.count() == 0 {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+                streams.latest().push(picture(1, 7));
+            });
+            let frame = rig.viewer.frame(None).unwrap();
+            assert_eq!((frame.order, frame.data[0]), (Order::Bgra, 7));
+            assert_eq!(rig.shots.load(Ordering::Relaxed), 0, "no screenshot taken");
+            let started = rig.viewer.generation().unwrap();
+            // Nothing new, nothing to send.
+            std::thread::sleep(POLL * 2);
+            assert_eq!(rig.viewer.generation(), Some(started));
+            // The same picture again is nothing new either.
+            rig.streams.latest().push(picture(1, 7));
+            assert_eq!(rig.viewer.generation(), Some(started));
+            rig.streams.latest().push(picture(1, 8));
+            assert_eq!(rig.viewer.generation(), Some(started + 1));
+            assert_eq!(rig.viewer.frame(None).unwrap().data[0], 8);
+            assert_eq!(rig.streams.count(), 1, "one stream, kept");
+        }
+
+        #[test]
+        fn the_view_does_not_wait_for_an_action() {
+            let rig = rig(true);
+            rig.viewer.windows().unwrap();
+            rig.viewer.frame(Some(2)).unwrap();
+            rig.streams.latest().push(picture(2, 3));
+            // An action holds the session from here on.
+            let _busy = rig.session.lock().unwrap();
+            let viewer = rig.viewer.clone();
+            let streams = rig.streams.clone();
+            let (windows, alive, before, frame, after) = promptly(move || {
+                let windows = viewer.windows().unwrap();
+                let alive = viewer.is_alive();
+                let before = viewer.generation().unwrap();
+                streams.latest().push(picture(2, 4));
+                let frame = viewer.frame(Some(2)).unwrap();
+                (windows, alive, before, frame, viewer.generation().unwrap())
+            });
+            assert_eq!(windows.len(), 2);
+            assert!(alive);
+            assert_eq!(frame.data[0], 4);
+            assert_eq!(after, before + 1);
+        }
+
+        #[test]
+        fn each_window_and_size_has_a_stream_of_its_own() {
+            let rig = rig(true);
+            rig.viewer.windows().unwrap();
+            rig.viewer.frame(Some(1)).unwrap();
+            let first = rig.viewer.generation().unwrap();
+            rig.viewer.frame(Some(2)).unwrap();
+            assert_eq!(rig.streams.count(), 2);
+            let second = rig.viewer.generation().unwrap();
+            assert_ne!(first, second);
+            // Two people watching two windows each keep their stream.
+            rig.viewer.frame(Some(1)).unwrap();
+            assert_eq!(rig.streams.count(), 2);
+            rig.windows.lock().unwrap()[1] = window(2, 64.0);
+            rig.viewer.windows().unwrap();
+            rig.viewer.frame(Some(2)).unwrap();
+            assert_eq!(rig.streams.count(), 3);
+            let started = rig.streams.started.lock().unwrap();
+            assert_eq!(started[2].0.frame.width, 64.0);
+            // Restarted streams never repeat a generation.
+            assert!(![first, second].contains(&rig.viewer.generation().unwrap()));
+        }
+
+        #[test]
+        fn without_a_stream_the_view_falls_back_to_screenshots() {
+            let rig = rig(true);
+            rig.streams.refuse.store(true, Ordering::Relaxed);
+            let frame = rig.viewer.frame(None).unwrap();
+            assert_eq!(frame.order, Order::Rgba);
+            // Polled, so the generation ticks without pictures.
+            let before = rig.viewer.generation().unwrap();
+            std::thread::sleep(POLL + Duration::from_millis(20));
+            assert_ne!(rig.viewer.generation().unwrap(), before);
+            // Not asked again straight away.
+            rig.streams.refuse.store(false, Ordering::Relaxed);
+            rig.viewer.frame(None).unwrap();
+            assert_eq!(rig.streams.count(), 0);
+            assert_eq!(rig.shots.load(Ordering::Relaxed), 2);
+        }
+
+        #[test]
+        fn a_stopped_stream_is_replaced() {
+            let rig = rig(true);
+            let streams = rig.streams.clone();
+            std::thread::spawn(move || {
+                while streams.count() == 0 {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                streams.latest().push(picture(1, 1));
+            });
+            rig.viewer.frame(None).unwrap();
+            // Its window closed, say.
+            rig.streams.latest().stop();
+            rig.viewer.frame(None).unwrap();
+            assert_eq!(rig.streams.count(), 2);
+        }
     }
 }
