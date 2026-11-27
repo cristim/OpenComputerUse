@@ -25,6 +25,10 @@ use super::skill;
 const REMOTE_PORT: u16 = 8642;
 /// The first local port tried for a tunnel.
 const FIRST_LOCAL_PORT: u16 = 18642;
+/// The first local port tried for forwarding a remote live view server.
+const FIRST_LOCAL_VIEW_PORT: u16 = 17900;
+/// The first local port tried for forwarding a remote VNC server.
+const FIRST_LOCAL_VNC_PORT: u16 = 15900;
 const UNIT_PREFIX: &str = "ocu-tunnel-";
 const LABEL_PREFIX: &str = "com.infrawrench.opencomputeruse.tunnel.";
 const RELEASES_DOWNLOAD: &str = "https://github.com/IAmJSD/OpenComputerUse/releases/download";
@@ -178,24 +182,29 @@ pub fn ssh_args(t: &Target, mode: Mode, remote: &[&str]) -> Vec<String> {
 
 /// Arguments for the long-running tunnel from `127.0.0.1:local` to the
 /// remote loopback server. Never asks, never accepts an unknown host key.
+#[cfg(test)]
 pub fn tunnel_args(t: &Target, local: u16, remote_port: u16) -> Vec<String> {
-    let mut a: Vec<String> = [
-        "-N",
-        "-L",
-        &format!("127.0.0.1:{local}:127.0.0.1:{remote_port}"),
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "ExitOnForwardFailure=yes",
-        "-o",
-        "ServerAliveInterval=30",
-        "-o",
-        "ServerAliveCountMax=3",
-        "-o",
-        "StrictHostKeyChecking=yes",
-    ]
-    .map(String::from)
-    .to_vec();
+    tunnel_args_forwards(t, &[(local, remote_port)])
+}
+
+/// Arguments for the long-running tunnel forwarding one or more
+/// `(local_port, remote_port)` loopback pairs.
+pub fn tunnel_args_forwards(t: &Target, forwards: &[(u16, u16)]) -> Vec<String> {
+    let mut a: Vec<String> = vec!["-N".into()];
+    for &(local, remote_port) in forwards {
+        a.push("-L".into());
+        a.push(format!("127.0.0.1:{local}:127.0.0.1:{remote_port}"));
+    }
+    a.extend(
+        [
+            "-o", "BatchMode=yes",
+            "-o", "ExitOnForwardFailure=yes",
+            "-o", "ServerAliveInterval=30",
+            "-o", "ServerAliveCountMax=3",
+            "-o", "StrictHostKeyChecking=yes",
+        ]
+        .map(String::from),
+    );
     a.extend(t.key_opts());
     a.push("--".into());
     a.push(t.host.clone());
@@ -253,17 +262,18 @@ macro_rules! proc_awk {
 }
 
 /// The shell function `listeners`, which prints the `addr:port` of every
-/// listener, from ss or /proc/net/tcp; it fails with neither. `$OCU_PORT`
-/// must be set.
+/// listener, from ss or /proc/net/tcp; it fails with neither. Accepts an
+/// optional port argument (defaulting to `$OCU_PORT`).
 macro_rules! listeners_fn {
     () => {
         concat!(
             r#"listeners() {
+  p="${1:-$OCU_PORT}"
   if command -v ss >/dev/null 2>&1; then
     ss -ltn | awk 'NR > 1 { print $4 }'
   elif [ -r /proc/net/tcp ]; then
-    hex=$(printf '%04X' "$OCU_PORT")
-    cat /proc/net/tcp /proc/net/tcp6 2>/dev/null | awk -v hex="$hex" -v port="$OCU_PORT" '"#,
+    hex=$(printf '%04X' "$p")
+    cat /proc/net/tcp /proc/net/tcp6 2>/dev/null | awk -v hex="$hex" -v port="$p" '"#,
             proc_awk!(),
             r#"'
   else
@@ -370,33 +380,99 @@ echo "ocu-version: $ver" >&2
     r#"
 if [ "$(uname -s)" = Darwin ]; then
   command -v lsof >/dev/null 2>&1 || fail "need lsof to check what the server listens on"
-  out=$(lsof -nP -iTCP:"$OCU_PORT" -sTCP:LISTEN -Fn | sed -n 's/^n//p')
-  none="cannot verify that anything listens on port $OCU_PORT (lsof shows only this user's processes); turn the HTTP server on first if it is off"
+  port_listeners() { lsof -nP -iTCP:"$1" -sTCP:LISTEN -Fn | sed -n 's/^n//p'; }
+  none_msg() { echo "cannot verify that anything listens on port $1 (lsof shows only this user's processes); turn the HTTP server on first if it is off"; }
 else
-  out=$(listeners) || fail "need ss or /proc/net/tcp to check what the server listens on"
-  none="nothing listens on port $OCU_PORT; turn the HTTP server on first"
+  port_listeners() { listeners "$1"; }
+  none_msg() { echo "nothing listens on port $1; turn the HTTP server on first"; }
 fi
-mine=$(printf '%s\n' "$out" | grep -E ":$OCU_PORT\$" || true)
-[ -n "$mine" ] || fail "$none"
-reach=$(printf '%s\n' "$mine" | grep -xE '(127\.0\.0\.1|0\.0\.0\.0|\*|\[::\]|\[::ffff:127\.0\.0\.1\]|\[::ffff:0\.0\.0\.0\]):'"$OCU_PORT" || true)
-[ -n "$reach" ] || fail "the server listens only on $(printf '%s' "$mine" | tr '\n' ' '), which a tunnel to 127.0.0.1 cannot reach; set listen_on to 127.0.0.1 or all"
-open=$(printf '%s\n' "$mine" | grep -vxE '(127\.0\.0\.1|\[::1\]|\[::ffff:127\.0\.0\.1\]):'"$OCU_PORT" || true)
-[ -z "$open" ] || echo "ocu-setup: warning: the server also listens on $(printf '%s' "$open" | tr '\n' ' '), not just loopback; limit it with listen_on if that is unintended" >&2
+check_port() {
+  p="$1"
+  out=$(port_listeners "$p") || fail "need ss or /proc/net/tcp to check what the server listens on"
+  mine=$(printf '%s\n' "$out" | grep -E ":$p\$" || true)
+  [ -n "$mine" ] || fail "$(none_msg "$p")"
+  reach=$(printf '%s\n' "$mine" | grep -xE '(127\.0\.0\.1|0\.0\.0\.0|\*|\[::\]|\[::ffff:127\.0\.0\.1\]|\[::ffff:0\.0\.0\.0\]):'"$p" || true)
+  [ -n "$reach" ] || fail "the server listens only on $(printf '%s' "$mine" | tr '\n' ' '), which a tunnel to 127.0.0.1 cannot reach; set listen_on to 127.0.0.1 or all"
+  open=$(printf '%s\n' "$mine" | grep -vxE '(127\.0\.0\.1|\[::1\]|\[::ffff:127\.0\.0\.1\]):'"$p" || true)
+  [ -z "$open" ] || echo "ocu-setup: warning: the server also listens on $(printf '%s' "$open" | tr '\n' ' '), not just loopback; limit it with listen_on if that is unintended" >&2
+}
+check_port "$OCU_PORT"
+if [ -n "${OCU_VIEW_PORT:-}" ]; then check_port "$OCU_VIEW_PORT"; fi
+if [ -n "${OCU_VNC_PORT:-}" ]; then check_port "$OCU_VNC_PORT"; fi
 printf '%s\n' "$bin"
 "#
 );
 
-const DEVICE_ADD_BODY: &str = r#"set -eu
-exec "${OCU_BIN:-$HOME/.local/bin/opencomputeruse}" device add --name "$OCU_NAME" --url "$OCU_URL" ${OCU_REPLACE:+--replace}
-"#;
+const DEVICE_ADD_BODY: &str = concat!(
+    r#"set -eu
+fail() { echo "ocu-setup: $*" >&2; exit 1; }
+"#,
+    listeners_fn!(),
+    r#"
+bin="${OCU_BIN:-$HOME/.local/bin/opencomputeruse}"
+if [ -z "${OCU_CONFIGURE_VIEW:-}" ]; then
+  exec "$bin" device add --name "$OCU_NAME" --url "$OCU_URL" ${OCU_REPLACE:+--replace}
+fi
+key=$("$bin" device add --name "$OCU_NAME" --url "$OCU_URL" ${OCU_REPLACE:+--replace})
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+dropin_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/opencomputeruse.service.d"
+view_conf="$dropin_dir/view.conf"
+wait_ports() {
+  for p in "$@"; do
+    i=0
+    while ! (out=$(listeners "$p") && printf '%s\n' "$out" | grep -qx "127.0.0.1:$p"); do
+      i=$((i + 1)); [ "$i" -lt 10 ] || fail "the server is not listening on 127.0.0.1:$p"; sleep 1
+    done
+  done
+}
+if [ -n "${OCU_VIEW_PORT:-}${OCU_VNC_PORT:-}" ]; then
+  mkdir -p "$dropin_dir"
+  view_token="$key"
+  if [ -z "${OCU_REPLACE:-}" ] && [ -f "$view_conf" ]; then
+    existing_token=$(sed -n 's/^Environment=OCU_VIEW_TOKEN=//p' "$view_conf" | head -n 1)
+    [ -z "$existing_token" ] || view_token="$existing_token"
+  fi
+  {
+    echo "[Service]"
+    [ -z "${OCU_VIEW_PORT:-}" ] || echo "Environment=OCU_VIEW_LISTEN=127.0.0.1:$OCU_VIEW_PORT"
+    [ -z "${OCU_VNC_PORT:-}" ] || echo "Environment=OCU_VNC_LISTEN=127.0.0.1:$OCU_VNC_PORT"
+    echo "Environment=OCU_VIEW_TOKEN=$view_token"
+  } > "$view_conf"
+  chmod 600 "$view_conf"
+  systemctl --user daemon-reload && systemctl --user restart opencomputeruse.service
+  wait_ports "$OCU_PORT" ${OCU_VIEW_PORT:-} ${OCU_VNC_PORT:-}
+elif [ -f "$view_conf" ]; then
+  rm -f "$view_conf"
+  systemctl --user daemon-reload && systemctl --user restart opencomputeruse.service
+  wait_ports "$OCU_PORT"
+fi
+printf '%s\n' "$key"
+"#
+);
 
 const DEVICE_REMOVE_BODY: &str = r#"set -eu
+view_conf="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/opencomputeruse.service.d/view.conf"
+if [ -n "${OCU_CONFIGURE_VIEW:-}" ] && [ -f "$view_conf" ]; then
+  rm -f "$view_conf"
+  export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+  systemctl --user daemon-reload 2>/dev/null || true
+  systemctl --user restart opencomputeruse.service 2>/dev/null || true
+fi
 exec "${OCU_BIN:-$HOME/.local/bin/opencomputeruse}" device remove --name "$OCU_NAME"
 "#;
 
 /// The script to feed `sh -s` on the remote: a few quoted assignments, then
 /// a body that is the same every time.
 pub fn remote_script(job: &RemoteJob) -> Result<String> {
+    remote_script_with_view(job, None, None, false)
+}
+
+pub fn remote_script_with_view(
+    job: &RemoteJob,
+    view_port: Option<u16>,
+    vnc_port: Option<u16>,
+    configure_view: bool,
+) -> Result<String> {
     let mut s = String::new();
     let mut set = |k: &str, v: &str| s.push_str(&format!("{k}={}\n", sh_quote(v)));
     let body = match job {
@@ -415,29 +491,27 @@ pub fn remote_script(job: &RemoteJob) -> Result<String> {
         }
         RemoteJob::Check { port } => {
             set("OCU_PORT", &port.to_string());
+            view_port.inspect(|vp| set("OCU_VIEW_PORT", &vp.to_string()));
+            vnc_port.inspect(|vnc| set("OCU_VNC_PORT", &vnc.to_string()));
             CHECK_BODY
         }
-        RemoteJob::DeviceAdd {
-            bin,
-            name,
-            url,
-            replace,
-        } => {
+        RemoteJob::DeviceAdd { bin, name, url, replace } => {
             validate_name(name)?;
             ensure!(
                 url.starts_with("http://127.0.0.1:")
-                    && url
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '/' | '.')),
+                    && url.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '/' | '.')),
                 "odd url \"{url}\""
             );
-            if let Some(b) = bin {
-                validate_remote_bin(b)?;
-                set("OCU_BIN", b);
-            }
+            bin.map(|b| validate_remote_bin(b).map(|()| set("OCU_BIN", b))).transpose()?;
             set("OCU_NAME", name);
             set("OCU_URL", url);
             set("OCU_REPLACE", if *replace { "1" } else { "" });
+            if configure_view {
+                set("OCU_CONFIGURE_VIEW", "1");
+                set("OCU_PORT", &REMOTE_PORT.to_string());
+                view_port.inspect(|vp| set("OCU_VIEW_PORT", &vp.to_string()));
+                vnc_port.inspect(|vnc| set("OCU_VNC_PORT", &vnc.to_string()));
+            }
             DEVICE_ADD_BODY
         }
         RemoteJob::DeviceRemove { bin, name } => {
@@ -447,6 +521,9 @@ pub fn remote_script(job: &RemoteJob) -> Result<String> {
                 set("OCU_BIN", b);
             }
             set("OCU_NAME", name);
+            if configure_view {
+                set("OCU_CONFIGURE_VIEW", "1");
+            }
             DEVICE_REMOVE_BODY
         }
     };
@@ -526,22 +603,47 @@ pub fn tunnel_plist(name: &str, ssh: &str, args: &[String]) -> Result<String> {
 }
 
 /// The local port a tunnel unit or plist forwards from.
+#[cfg(test)]
 pub fn tunnel_port(text: &str) -> Option<u16> {
-    let head = &text[..text.find(":127.0.0.1:")?];
-    let digits: String = head
-        .chars()
-        .rev()
-        .take_while(char::is_ascii_digit)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
-    digits.parse().ok()
+    tunnel_forwards(text).into_iter().next().map(|(l, _)| l)
+}
+
+/// Every `(local_port, remote_port)` pair a tunnel unit or plist forwards.
+pub fn tunnel_forwards(text: &str) -> Vec<(u16, u16)> {
+    let mut out = Vec::new();
+    let needle = ":127.0.0.1:";
+    let mut rest = text;
+    while let Some(idx) = rest.find(needle) {
+        let local_digits: String = rest[..idx]
+            .chars()
+            .rev()
+            .take_while(char::is_ascii_digit)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        let after = &rest[idx + needle.len()..];
+        let remote_digits: String = after.chars().take_while(char::is_ascii_digit).collect();
+        if let (Ok(l), Ok(r)) = (local_digits.parse::<u16>(), remote_digits.parse::<u16>()) {
+            out.push((l, r));
+        }
+        rest = after;
+    }
+    out
 }
 
 /// The tunnels already set up in `dir`, as (name, local port), from files
 /// named `prefix` + name + `suffix`.
 fn existing_tunnels(dir: &Path, prefix: &str, suffix: &str) -> Vec<(String, u16)> {
+    existing_forwards(dir, prefix, suffix)
+        .into_iter()
+        .filter_map(|(name, fwds)| fwds.first().map(|&(l, _)| (name, l)))
+        .collect()
+}
+
+/// The tunnels already set up in `dir`, with every `(local_port, remote_port)`
+/// forward from each unit or plist.
+fn existing_forwards(dir: &Path, prefix: &str, suffix: &str) -> Vec<(String, Vec<(u16, u16)>)> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -550,8 +652,8 @@ fn existing_tunnels(dir: &Path, prefix: &str, suffix: &str) -> Vec<(String, u16)
         .filter_map(|e| {
             let file = e.file_name().to_string_lossy().into_owned();
             let name = file.strip_prefix(prefix)?.strip_suffix(suffix)?.to_string();
-            let port = tunnel_port(&std::fs::read_to_string(e.path()).ok()?)?;
-            Some((name, port))
+            let fwds = tunnel_forwards(&std::fs::read_to_string(e.path()).ok()?);
+            (!fwds.is_empty()).then_some((name, fwds))
         })
         .collect()
 }
@@ -572,6 +674,25 @@ pub fn pick_port(
         .context("no free local port from 18642 up")
 }
 
+pub fn pick_forward_port(
+    name: &str,
+    remote_port: u16,
+    base_local: u16,
+    existing: &[(String, Vec<(u16, u16)>)],
+    also_taken: &[u16],
+    is_free: impl Fn(u16) -> bool,
+) -> Result<u16> {
+    let mut range = base_local..base_local + 200;
+    if let Some(&(_, ref fwds)) = existing.iter().find(|(n, _)| n == name) {
+        if let Some(&(local, _)) = fwds.iter().find(|&&(l, r)| r == remote_port && range.contains(&l) && !also_taken.contains(&l)) {
+            return Ok(local);
+        }
+    }
+    let mut taken: HashSet<u16> = existing.iter().flat_map(|(_, fwds)| fwds.iter().map(|&(l, _)| l)).collect();
+    taken.extend(also_taken.iter().copied());
+    range.find(|p| !taken.contains(p) && is_free(*p)).with_context(|| format!("no free local port from {base_local} up"))
+}
+
 // -------------------------------------------------------------- runner
 
 /// What a setup needs, from `ssh-setup`'s arguments or the app's form.
@@ -584,6 +705,11 @@ pub struct Options {
     /// installing one.
     pub use_installed: bool,
     pub remote_port: u16,
+    /// Optional remote live-view (HTTP/WebSocket + sound) loopback port to
+    /// forward (e.g. 7900 -> 17900).
+    pub view_port: Option<u16>,
+    /// Optional remote VNC loopback port to forward (e.g. 5900 -> 15900).
+    pub vnc_port: Option<u16>,
     /// Give a remote device of the same name a new key.
     pub replace: bool,
 }
@@ -621,13 +747,29 @@ impl Options {
             key,
             use_installed,
             remote_port: remote_port.unwrap_or(REMOTE_PORT),
+            view_port: None,
+            vnc_port: None,
             replace,
         })
     }
+
+    pub fn with_forwards(mut self, view_port: Option<u16>, vnc_port: Option<u16>) -> Result<Self> {
+        ensure!(view_port != Some(self.remote_port), "--view-port must differ from the HTTP server port ({})", self.remote_port);
+        ensure!(vnc_port != Some(self.remote_port), "--vnc-port must differ from the HTTP server port ({})", self.remote_port);
+        ensure!(vnc_port.is_none() || vnc_port != view_port, "--vnc-port must differ from --view-port");
+        self.view_port = view_port;
+        self.vnc_port = vnc_port;
+        Ok(self)
+    }
+}
+
+fn parse_port_flag(flag: &str, v: &str) -> Result<u16> {
+    v.parse::<u16>().ok().filter(|p| *p != 0).with_context(|| format!("{flag} takes 1 to 65535, not \"{v}\""))
 }
 
 fn parse_args(args: &[String]) -> Result<Options> {
     let (mut host, mut name, mut key, mut remote_port) = (None, None, None, None);
+    let (mut view_port, mut vnc_port) = (None, None);
     let (mut use_installed, mut replace) = (false, false);
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -636,30 +778,17 @@ fn parse_args(args: &[String]) -> Result<Options> {
             "-i" | "--identity" => key = it.next().cloned(),
             "--use-installed" => use_installed = true,
             "--replace" => replace = true,
-            "--remote-port" => {
-                let v = it.next().map(String::as_str).unwrap_or_default();
-                remote_port = Some(
-                    v.parse::<u16>()
-                        .ok()
-                        .filter(|p| *p != 0)
-                        .with_context(|| format!("--remote-port takes 1 to 65535, not \"{v}\""))?,
-                );
-            }
+            "--remote-port" => remote_port = Some(parse_port_flag("--remote-port", it.next().map(String::as_str).unwrap_or_default())?),
+            "--view-port" => view_port = Some(parse_port_flag("--view-port", it.next().map(String::as_str).unwrap_or_default())?),
+            "--vnc-port" => vnc_port = Some(parse_port_flag("--vnc-port", it.next().map(String::as_str).unwrap_or_default())?),
             _ if a.starts_with('-') => bail!("unknown option \"{a}\" for ssh-setup"),
             _ if host.is_none() => host = Some(a.clone()),
             _ => bail!("unexpected \"{a}\""),
         }
     }
-    let usage = "usage: opencomputeruse ssh-setup HOST --name NAME [-i KEYFILE] [--replace] [--use-installed [--remote-port P]] (HOST is an SSH alias or user@host)";
+    let usage = "usage: opencomputeruse ssh-setup HOST --name NAME [-i KEYFILE] [--replace] [--view-port P] [--vnc-port P] [--use-installed [--remote-port P]] (HOST is an SSH alias or user@host)";
     let (host, name) = (host.context(usage)?, name.context(usage)?);
-    Options::new(
-        &host,
-        &name,
-        key.as_deref(),
-        use_installed,
-        remote_port,
-        replace,
-    )
+    Options::new(&host, &name, key.as_deref(), use_installed, remote_port, replace)?.with_forwards(view_port, vnc_port)
 }
 
 /// What the remote check reported.
@@ -884,9 +1013,9 @@ fn remove_tunnel(name: &str) {
     }
 }
 
-fn install_tunnel(t: &Target, name: &str, local: u16, remote_port: u16) -> Result<()> {
+fn install_tunnel(t: &Target, name: &str, forwards: &[(u16, u16)]) -> Result<()> {
     let ssh = find_ssh()?;
-    let args = tunnel_args(t, local, remote_port);
+    let args = tunnel_args_forwards(t, forwards);
     std::fs::create_dir_all(unit_dir())?;
     let text = if cfg!(target_os = "macos") {
         tunnel_plist(name, &ssh, &args)?
@@ -1109,6 +1238,8 @@ pub enum Note {
 pub struct Done {
     pub name: String,
     pub url: String,
+    pub view_url: Option<String>,
+    pub vnc_addr: Option<String>,
     pub hosts: PathBuf,
 }
 
@@ -1156,6 +1287,12 @@ pub fn setup(args: &[String]) -> Result<()> {
             "a systemd user unit; run `loginctl enable-linger` here to keep it across logouts"
         }
     );
+    if let Some(view_url) = &done.view_url {
+        println!("Live view (browser + sound): {view_url}");
+    }
+    if let Some(vnc_addr) = &done.vnc_addr {
+        println!("VNC (RFB 3.8): {vnc_addr}");
+    }
     println!("After the remote reboots, calls fail with resets until its server is back up (a minute or so).");
     Ok(())
 }
@@ -1204,15 +1341,35 @@ pub fn connect(o: &Options, interactive: bool, note: &mut dyn FnMut(Note)) -> Re
     check_unattended_login(&target)?;
 
     let dir = unit_dir();
-    let existing = if cfg!(target_os = "macos") {
-        existing_tunnels(&dir, LABEL_PREFIX, ".plist")
+    let (existing, existing_fwds) = if cfg!(target_os = "macos") {
+        (existing_tunnels(&dir, LABEL_PREFIX, ".plist"), existing_forwards(&dir, LABEL_PREFIX, ".plist"))
     } else {
-        existing_tunnels(&dir, UNIT_PREFIX, ".service")
+        (existing_tunnels(&dir, UNIT_PREFIX, ".service"), existing_forwards(&dir, UNIT_PREFIX, ".service"))
     };
-    let local = pick_port(&o.name, &existing, |port| {
-        std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
-    })?;
+    let is_free = |port: u16| std::net::TcpListener::bind(("127.0.0.1", port)).is_ok();
+    let local = pick_port(&o.name, &existing, is_free)?;
+    let mut forwards = vec![(local, o.remote_port)];
+    let mut also_taken = vec![local];
+    let view_local = match o.view_port {
+        Some(vp) => {
+            let l = pick_forward_port(&o.name, vp, FIRST_LOCAL_VIEW_PORT, &existing_fwds, &also_taken, is_free)?;
+            forwards.push((l, vp));
+            also_taken.push(l);
+            Some(l)
+        }
+        None => None,
+    };
+    let vnc_local = match o.vnc_port {
+        Some(vnc) => {
+            let l = pick_forward_port(&o.name, vnc, FIRST_LOCAL_VNC_PORT, &existing_fwds, &also_taken, is_free)?;
+            forwards.push((l, vnc));
+            Some(l)
+        }
+        None => None,
+    };
     let url = format!("http://127.0.0.1:{local}");
+    let view_url = view_local.map(|l| format!("http://127.0.0.1:{l}/view"));
+    let vnc_addr = vnc_local.map(|l| format!("127.0.0.1:{l}"));
 
     let batch = |remote: &[&str]| ssh_args(&target, Mode::Batch, remote);
     let checked = if o.use_installed {
@@ -1220,9 +1377,7 @@ pub fn connect(o: &Options, interactive: bool, note: &mut dyn FnMut(Note)) -> Re
             "Checking the opencomputeruse already on the remote (port {})",
             o.remote_port
         )));
-        let check = remote_script(&RemoteJob::Check {
-            port: o.remote_port,
-        })?;
+        let check = remote_script_with_view(&RemoteJob::Check { port: o.remote_port }, o.view_port, o.vnc_port, false)?;
         let out = run_checked(
             &batch(&["sh", "-s"]),
             Some(&check),
@@ -1256,12 +1411,10 @@ pub fn connect(o: &Options, interactive: bool, note: &mut dyn FnMut(Note)) -> Re
     let bin = checked.as_ref().map(|c| c.bin.as_str());
 
     note(Note::Step("Creating the device key".into()));
-    let add = remote_script(&RemoteJob::DeviceAdd {
-        bin,
-        name: &o.name,
-        url: &url,
-        replace: o.replace,
-    })?;
+    let add = remote_script_with_view(
+        &RemoteJob::DeviceAdd { bin, name: &o.name, url: &url, replace: o.replace },
+        o.view_port, o.vnc_port, !o.use_installed,
+    )?;
     let (ok, added) = run_ssh_status(&batch(&["sh", "-s"]), Some(&add), interactive, true)?;
     if !ok && added.stderr.contains("ocu-device: exists") {
         return Err(NameTaken(o.name.clone()).into());
@@ -1284,8 +1437,11 @@ pub fn connect(o: &Options, interactive: bool, note: &mut dyn FnMut(Note)) -> Re
     note(Note::Step("Starting the tunnel".into()));
     let finish = || -> Result<PathBuf> {
         ensure!(is_key(&key), "the remote did not return a key");
-        install_tunnel(&target, &o.name, local, o.remote_port)?;
+        install_tunnel(&target, &o.name, &forwards)?;
         check_tunnel(local, &key)?;
+        for &(extra_local, _) in &forwards[1..] {
+            verify_listener_is_ssh(extra_local)?;
+        }
         super::save_host_entry(&skill::named_host_entry(&o.name, &url, &key))
     };
     let hosts = match finish() {
@@ -1298,7 +1454,10 @@ pub fn connect(o: &Options, interactive: bool, note: &mut dyn FnMut(Note)) -> Re
                     o.name
                 )));
             } else {
-                let rm = remote_script(&RemoteJob::DeviceRemove { bin, name: &o.name })?;
+                let rm = remote_script_with_view(
+                    &RemoteJob::DeviceRemove { bin, name: &o.name },
+                    o.view_port, o.vnc_port, !o.use_installed && (o.view_port.is_some() || o.vnc_port.is_some()),
+                )?;
                 let undone = run_checked(
                     &batch(&["sh", "-s"]),
                     Some(&rm),
@@ -1316,11 +1475,9 @@ pub fn connect(o: &Options, interactive: bool, note: &mut dyn FnMut(Note)) -> Re
             return Err(e.context("setup did not finish"));
         }
     };
-    Ok(Done {
-        name: o.name.clone(),
-        url,
-        hosts,
-    })
+    view_url.as_ref().inspect(|u| note(Note::Info(format!("Live view tunnel: {u}"))));
+    vnc_addr.as_ref().inspect(|v| note(Note::Info(format!("VNC tunnel: {v}"))));
+    Ok(Done { name: o.name.clone(), url, view_url, vnc_addr, hosts })
 }
 
 #[cfg(test)]
@@ -2217,5 +2374,30 @@ mod tests {
         assert!(is_key("ocu_0123abcd"));
         assert!(!is_key("ocu_"));
         assert!(!is_key("Warning: something"));
+    }
+
+    #[test]
+    fn multi_port_forwards_parse_and_reuse_existing() {
+        let a = tunnel_args_forwards(&target(None), &[(18642, 8642), (17900, 7900), (15900, 5902)]);
+        let unit = tunnel_unit("oma", "oma", "/usr/bin/ssh", &a).unwrap();
+        assert_eq!(tunnel_port(&unit), Some(18642));
+        assert_eq!(tunnel_forwards(&unit), vec![(18642, 8642), (17900, 7900), (15900, 5902)]);
+        let existing = vec![("oma".into(), vec![(18642, 8642), (17900, 7900), (15900, 5902)])];
+        assert_eq!(
+            pick_forward_port("oma", 7900, FIRST_LOCAL_VIEW_PORT, &existing, &[18642], |_| false).unwrap(),
+            17900
+        );
+        assert_eq!(
+            pick_forward_port("oma", 5902, FIRST_LOCAL_VNC_PORT, &existing, &[18642, 17900], |_| false).unwrap(),
+            15900
+        );
+        assert_eq!(
+            pick_forward_port("other", 7900, FIRST_LOCAL_VIEW_PORT, &existing, &[18643], |_| true).unwrap(),
+            17901
+        );
+        let opts = parse_args(&["oma", "--name", "oma", "--view-port", "7900", "--vnc-port", "5902"].map(String::from)).unwrap();
+        assert_eq!((opts.view_port, opts.vnc_port), (Some(7900), Some(5902)));
+        assert!(parse_args(&["oma", "--name", "oma", "--view-port", "8642"].map(String::from)).is_err());
+        assert!(parse_args(&["oma", "--name", "oma", "--view-port", "7900", "--vnc-port", "7900"].map(String::from)).is_err());
     }
 }

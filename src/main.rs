@@ -46,12 +46,14 @@ USAGE:
     opencomputeruse device remove NAME    Remove a device by ID or name and its key
     opencomputeruse device remove --name N
                                           Remove only the device named N
-    opencomputeruse ssh-setup HOST --name NAME [-i KEYFILE] [--replace]
+    opencomputeruse ssh-setup HOST --name NAME [-i KEYFILE] [--replace] [--view-port P] [--vnc-port P]
                                           HOST is an SSH alias or user@host
                                           Install this version on a Linux host over SSH, serve it there
                                           on loopback only, and keep an SSH tunnel to it up from here.
-                                          --replace gives a remote device of that name a new key
-    opencomputeruse ssh-setup HOST --name NAME --use-installed [--remote-port P]
+                                          --view-port and --vnc-port also forward the remote live view
+                                          (with sound) and VNC servers. --replace gives a remote device
+                                          of that name a new key
+    opencomputeruse ssh-setup HOST --name NAME --use-installed [--remote-port P] [--view-port P] [--vnc-port P]
                                           Instead connect to an opencomputeruse already running there
                                           (Linux or macOS; its HTTP server on port P, default 8642)
     opencomputeruse extract FIELDS (--app APP [--wait MS] | --active-window | --state TEXT | --state-file F)
