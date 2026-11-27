@@ -464,7 +464,7 @@ CORS is open, since the token is the only credential.
 | `GET /sessions/{id}/view` | the WebSocket below |
 
 A `Session` is `{"session_id", "session": {"id", "app", "pid", "backend",
-"details"}, "windows": [Window], "view_path"?, "vnc_listen"?}`, and a `Window`
+"details"}, "windows": [Window], "view_path"?, "vnc_listen"?, "audio"?}`, and a `Window`
 is `{"id", "title", "frame": {"x", "y", "width", "height"}, "on_screen"}`.
 
 ### The WebSocket
@@ -478,7 +478,8 @@ and needs none.
 The server sends JSON text messages:
 
 - `{"type": "hello", "session": {...}, "windows": [Window], "window": ID,
-  "format": "jpeg"}` first.
+  "format": "jpeg", "audio": true | false}` first (`audio` is `true` when
+  live desktop audio streaming via `parec` is available).
 - `{"type": "windows", "windows": [Window], "window": ID}` when windows
   open, close, move or are retitled. When the watched window goes, the
   view moves to the first one (`window` is then `null` if there is none).
@@ -486,7 +487,8 @@ The server sends JSON text messages:
   The connection stays open.
 - `{"type": "ended"}` when the session ends, before closing.
 
-and binary messages, each a 20-byte header (little-endian) then an image:
+and binary messages. Image frames carry a 20-byte header (little-endian)
+then an image:
 
 | Offset | Type | Field |
 | --- | --- | --- |
@@ -505,6 +507,18 @@ The first picture, and the first after the window's size changes, is a
 keyframe; after that only the box that changed is sent, to draw at (x, y)
 over what the client holds. Pictures come when something changed, at most
 about 30 a second on Wayland and 10 on X11.
+
+When the client enables live audio (`{"type": "audio", "enabled": true}`),
+the server also sends binary audio chunks, each an 8-byte header
+(little-endian) followed by interleaved signed 16-bit little-endian PCM
+(`s16le`) samples:
+
+| Offset | Type | Field |
+| --- | --- | --- |
+| 0 | u8 | kind: `2` (audio PCM `s16le`) |
+| 1 | u8 | channels (`1` mono, `2` stereo) |
+| 2 | u16 | reserved (`0`) |
+| 4 | u32 | sample rate in Hz (e.g. `48000`) |
 
 The client sends JSON text messages. Coordinates are the window's pixels,
 the same grid as its pictures and the agent's tools:
@@ -529,6 +543,8 @@ the same grid as its pictures and the agent's tools:
   windows filling it (Wayland; 64 to 8192 pixels). X11 answers with an
   error.
 - `{"type": "window", "id"}`: watches another window.
+- `{"type": "audio", "enabled": true | false}`: starts or stops streaming
+  live desktop audio (`kind: 2` binary messages).
 - `{"type": "refresh"}`: the next picture is a keyframe.
 
 The agent keeps working while a person is connected, and both see each
@@ -640,12 +656,15 @@ The server follows these as addresses come and go, and waits while none of
 them has one: `opencomputeruse serve --listen-on tailscale` listens once
 Tailscale connects.
 
-`opencomputeruse ssh-setup HOST --name NAME`, with an SSH alias or `user@host`
-as HOST, reaches a Linux host
+`opencomputeruse ssh-setup HOST --name NAME [--view-port P] [--vnc-port P]`,
+with an SSH alias or `user@host` as HOST, reaches a Linux host
 without opening its port: it installs this version there, serves on loopback
 only, creates a device key and keeps an SSH tunnel up from this computer,
-writing the tunnel's `http://127.0.0.1:PORT` URL to the hosts file. With
-`--use-installed [--remote-port P]` it connects to an opencomputeruse already
+writing the tunnel's `http://127.0.0.1:PORT` URL to the hosts file (and
+optionally forwarding the remote live view + sound server from `--view-port`
+to `127.0.0.1:17900+` and VNC server from `--vnc-port` to `127.0.0.1:15900+`).
+With `--use-installed [--remote-port P] [--view-port P] [--vnc-port P]` it
+connects to an opencomputeruse already
 running on the host (Linux or macOS, HTTP server on) instead, changing
 nothing there but the new device. A name the host already has a device for
 is refused; `--replace` gives that device a new key. The app does the same
