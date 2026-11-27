@@ -40,12 +40,11 @@ fn find_parec() -> Option<PathBuf> {
             return Some(path);
         }
     }
-    std::env::var_os("PATH")
-        .and_then(|paths| {
-            std::env::split_paths(&paths)
-                .map(|d| d.join("parec"))
-                .find(|p| p.is_file())
-        })
+    std::env::var_os("PATH").and_then(|paths| {
+        std::env::split_paths(&paths)
+            .map(|d| d.join("parec"))
+            .find(|p| p.is_file())
+    })
 }
 
 /// Whether `parec` is available on this system to stream monitor audio.
@@ -60,8 +59,13 @@ impl AudioCapture {
         })?;
         let mut cmd = Command::new(&bin);
         cmd.args([
-            "-d", "@DEFAULT_MONITOR@", "--raw", "--format=s16le",
-            "--rate=48000", "--channels=2", "--latency-msec=20",
+            "-d",
+            "@DEFAULT_MONITOR@",
+            "--raw",
+            "--format=s16le",
+            "--rate=48000",
+            "--channels=2",
+            "--latency-msec=20",
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
