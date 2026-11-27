@@ -123,11 +123,10 @@ impl Drop for AudioCapture {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
     #[test]
     fn capture_reads_full_chunks_and_reports_stopped() {
         use std::os::unix::fs::PermissionsExt as _;
