@@ -585,6 +585,7 @@ fn handle_client_msg(
         }
         other => bail!("unknown RFB client message type {other}"),
     }
+    Ok(())
 }
 
 /// Parses the client's 12-byte `ProtocolVersion` banner (`RFB xxx.yyy\n`).
