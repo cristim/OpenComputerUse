@@ -420,8 +420,7 @@ mod tests {
         assert!(pointer_input(PointerAction::Down, 0.0, 0.0, 4).is_err());
         let m: ClientMessage = serde_json::from_str(r#"{"type":"refresh"}"#).unwrap();
         assert_eq!(m, ClientMessage::Refresh);
-        let a: ClientMessage =
-            serde_json::from_str(r#"{"type":"audio","enabled":true}"#).unwrap();
+        let a: ClientMessage = serde_json::from_str(r#"{"type":"audio","enabled":true}"#).unwrap();
         assert_eq!(a, ClientMessage::Audio { enabled: true });
         let enc = encode_audio(48_000, 2, &[1, 2, 3, 4, 5]);
         assert_eq!(enc.len(), AUDIO_HEADER + 4);

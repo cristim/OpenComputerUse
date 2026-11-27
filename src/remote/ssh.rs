@@ -197,11 +197,16 @@ pub fn tunnel_args_forwards(t: &Target, forwards: &[(u16, u16)]) -> Vec<String> 
     }
     a.extend(
         [
-            "-o", "BatchMode=yes",
-            "-o", "ExitOnForwardFailure=yes",
-            "-o", "ServerAliveInterval=30",
-            "-o", "ServerAliveCountMax=3",
-            "-o", "StrictHostKeyChecking=yes",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ExitOnForwardFailure=yes",
+            "-o",
+            "ServerAliveInterval=30",
+            "-o",
+            "ServerAliveCountMax=3",
+            "-o",
+            "StrictHostKeyChecking=yes",
         ]
         .map(String::from),
     );
@@ -495,14 +500,22 @@ pub fn remote_script_with_view(
             vnc_port.inspect(|vnc| set("OCU_VNC_PORT", &vnc.to_string()));
             CHECK_BODY
         }
-        RemoteJob::DeviceAdd { bin, name, url, replace } => {
+        RemoteJob::DeviceAdd {
+            bin,
+            name,
+            url,
+            replace,
+        } => {
             validate_name(name)?;
             ensure!(
                 url.starts_with("http://127.0.0.1:")
-                    && url.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '/' | '.')),
+                    && url
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '/' | '.')),
                 "odd url \"{url}\""
             );
-            bin.map(|b| validate_remote_bin(b).map(|()| set("OCU_BIN", b))).transpose()?;
+            bin.map(|b| validate_remote_bin(b).map(|()| set("OCU_BIN", b)))
+                .transpose()?;
             set("OCU_NAME", name);
             set("OCU_URL", url);
             set("OCU_REPLACE", if *replace { "1" } else { "" });
@@ -683,14 +696,22 @@ pub fn pick_forward_port(
     is_free: impl Fn(u16) -> bool,
 ) -> Result<u16> {
     let mut range = base_local..base_local + 200;
-    if let Some(&(_, ref fwds)) = existing.iter().find(|(n, _)| n == name) {
-        if let Some(&(local, _)) = fwds.iter().find(|&&(l, r)| r == remote_port && range.contains(&l) && !also_taken.contains(&l)) {
+    if let Some((_, fwds)) = existing.iter().find(|(n, _)| n == name) {
+        if let Some(&(local, _)) = fwds
+            .iter()
+            .find(|&&(l, r)| r == remote_port && range.contains(&l) && !also_taken.contains(&l))
+        {
             return Ok(local);
         }
     }
-    let mut taken: HashSet<u16> = existing.iter().flat_map(|(_, fwds)| fwds.iter().map(|&(l, _)| l)).collect();
+    let mut taken: HashSet<u16> = existing
+        .iter()
+        .flat_map(|(_, fwds)| fwds.iter().map(|&(l, _)| l))
+        .collect();
     taken.extend(also_taken.iter().copied());
-    range.find(|p| !taken.contains(p) && is_free(*p)).with_context(|| format!("no free local port from {base_local} up"))
+    range
+        .find(|p| !taken.contains(p) && is_free(*p))
+        .with_context(|| format!("no free local port from {base_local} up"))
 }
 
 // -------------------------------------------------------------- runner
@@ -754,9 +775,20 @@ impl Options {
     }
 
     pub fn with_forwards(mut self, view_port: Option<u16>, vnc_port: Option<u16>) -> Result<Self> {
-        ensure!(view_port != Some(self.remote_port), "--view-port must differ from the HTTP server port ({})", self.remote_port);
-        ensure!(vnc_port != Some(self.remote_port), "--vnc-port must differ from the HTTP server port ({})", self.remote_port);
-        ensure!(vnc_port.is_none() || vnc_port != view_port, "--vnc-port must differ from --view-port");
+        ensure!(
+            view_port != Some(self.remote_port),
+            "--view-port must differ from the HTTP server port ({})",
+            self.remote_port
+        );
+        ensure!(
+            vnc_port != Some(self.remote_port),
+            "--vnc-port must differ from the HTTP server port ({})",
+            self.remote_port
+        );
+        ensure!(
+            vnc_port.is_none() || vnc_port != view_port,
+            "--vnc-port must differ from --view-port"
+        );
         self.view_port = view_port;
         self.vnc_port = vnc_port;
         Ok(self)
@@ -764,7 +796,10 @@ impl Options {
 }
 
 fn parse_port_flag(flag: &str, v: &str) -> Result<u16> {
-    v.parse::<u16>().ok().filter(|p| *p != 0).with_context(|| format!("{flag} takes 1 to 65535, not \"{v}\""))
+    v.parse::<u16>()
+        .ok()
+        .filter(|p| *p != 0)
+        .with_context(|| format!("{flag} takes 1 to 65535, not \"{v}\""))
 }
 
 fn parse_args(args: &[String]) -> Result<Options> {
@@ -778,9 +813,24 @@ fn parse_args(args: &[String]) -> Result<Options> {
             "-i" | "--identity" => key = it.next().cloned(),
             "--use-installed" => use_installed = true,
             "--replace" => replace = true,
-            "--remote-port" => remote_port = Some(parse_port_flag("--remote-port", it.next().map(String::as_str).unwrap_or_default())?),
-            "--view-port" => view_port = Some(parse_port_flag("--view-port", it.next().map(String::as_str).unwrap_or_default())?),
-            "--vnc-port" => vnc_port = Some(parse_port_flag("--vnc-port", it.next().map(String::as_str).unwrap_or_default())?),
+            "--remote-port" => {
+                remote_port = Some(parse_port_flag(
+                    "--remote-port",
+                    it.next().map(String::as_str).unwrap_or_default(),
+                )?)
+            }
+            "--view-port" => {
+                view_port = Some(parse_port_flag(
+                    "--view-port",
+                    it.next().map(String::as_str).unwrap_or_default(),
+                )?)
+            }
+            "--vnc-port" => {
+                vnc_port = Some(parse_port_flag(
+                    "--vnc-port",
+                    it.next().map(String::as_str).unwrap_or_default(),
+                )?)
+            }
             _ if a.starts_with('-') => bail!("unknown option \"{a}\" for ssh-setup"),
             _ if host.is_none() => host = Some(a.clone()),
             _ => bail!("unexpected \"{a}\""),
@@ -788,7 +838,15 @@ fn parse_args(args: &[String]) -> Result<Options> {
     }
     let usage = "usage: opencomputeruse ssh-setup HOST --name NAME [-i KEYFILE] [--replace] [--view-port P] [--vnc-port P] [--use-installed [--remote-port P]] (HOST is an SSH alias or user@host)";
     let (host, name) = (host.context(usage)?, name.context(usage)?);
-    Options::new(&host, &name, key.as_deref(), use_installed, remote_port, replace)?.with_forwards(view_port, vnc_port)
+    Options::new(
+        &host,
+        &name,
+        key.as_deref(),
+        use_installed,
+        remote_port,
+        replace,
+    )?
+    .with_forwards(view_port, vnc_port)
 }
 
 /// What the remote check reported.
@@ -1342,9 +1400,15 @@ pub fn connect(o: &Options, interactive: bool, note: &mut dyn FnMut(Note)) -> Re
 
     let dir = unit_dir();
     let (existing, existing_fwds) = if cfg!(target_os = "macos") {
-        (existing_tunnels(&dir, LABEL_PREFIX, ".plist"), existing_forwards(&dir, LABEL_PREFIX, ".plist"))
+        (
+            existing_tunnels(&dir, LABEL_PREFIX, ".plist"),
+            existing_forwards(&dir, LABEL_PREFIX, ".plist"),
+        )
     } else {
-        (existing_tunnels(&dir, UNIT_PREFIX, ".service"), existing_forwards(&dir, UNIT_PREFIX, ".service"))
+        (
+            existing_tunnels(&dir, UNIT_PREFIX, ".service"),
+            existing_forwards(&dir, UNIT_PREFIX, ".service"),
+        )
     };
     let is_free = |port: u16| std::net::TcpListener::bind(("127.0.0.1", port)).is_ok();
     let local = pick_port(&o.name, &existing, is_free)?;
@@ -1352,7 +1416,14 @@ pub fn connect(o: &Options, interactive: bool, note: &mut dyn FnMut(Note)) -> Re
     let mut also_taken = vec![local];
     let view_local = match o.view_port {
         Some(vp) => {
-            let l = pick_forward_port(&o.name, vp, FIRST_LOCAL_VIEW_PORT, &existing_fwds, &also_taken, is_free)?;
+            let l = pick_forward_port(
+                &o.name,
+                vp,
+                FIRST_LOCAL_VIEW_PORT,
+                &existing_fwds,
+                &also_taken,
+                is_free,
+            )?;
             forwards.push((l, vp));
             also_taken.push(l);
             Some(l)
@@ -1361,7 +1432,14 @@ pub fn connect(o: &Options, interactive: bool, note: &mut dyn FnMut(Note)) -> Re
     };
     let vnc_local = match o.vnc_port {
         Some(vnc) => {
-            let l = pick_forward_port(&o.name, vnc, FIRST_LOCAL_VNC_PORT, &existing_fwds, &also_taken, is_free)?;
+            let l = pick_forward_port(
+                &o.name,
+                vnc,
+                FIRST_LOCAL_VNC_PORT,
+                &existing_fwds,
+                &also_taken,
+                is_free,
+            )?;
             forwards.push((l, vnc));
             Some(l)
         }
@@ -1377,7 +1455,14 @@ pub fn connect(o: &Options, interactive: bool, note: &mut dyn FnMut(Note)) -> Re
             "Checking the opencomputeruse already on the remote (port {})",
             o.remote_port
         )));
-        let check = remote_script_with_view(&RemoteJob::Check { port: o.remote_port }, o.view_port, o.vnc_port, false)?;
+        let check = remote_script_with_view(
+            &RemoteJob::Check {
+                port: o.remote_port,
+            },
+            o.view_port,
+            o.vnc_port,
+            false,
+        )?;
         let out = run_checked(
             &batch(&["sh", "-s"]),
             Some(&check),
@@ -1412,8 +1497,15 @@ pub fn connect(o: &Options, interactive: bool, note: &mut dyn FnMut(Note)) -> Re
 
     note(Note::Step("Creating the device key".into()));
     let add = remote_script_with_view(
-        &RemoteJob::DeviceAdd { bin, name: &o.name, url: &url, replace: o.replace },
-        o.view_port, o.vnc_port, !o.use_installed,
+        &RemoteJob::DeviceAdd {
+            bin,
+            name: &o.name,
+            url: &url,
+            replace: o.replace,
+        },
+        o.view_port,
+        o.vnc_port,
+        !o.use_installed,
     )?;
     let (ok, added) = run_ssh_status(&batch(&["sh", "-s"]), Some(&add), interactive, true)?;
     if !ok && added.stderr.contains("ocu-device: exists") {
@@ -1456,7 +1548,9 @@ pub fn connect(o: &Options, interactive: bool, note: &mut dyn FnMut(Note)) -> Re
             } else {
                 let rm = remote_script_with_view(
                     &RemoteJob::DeviceRemove { bin, name: &o.name },
-                    o.view_port, o.vnc_port, !o.use_installed && (o.view_port.is_some() || o.vnc_port.is_some()),
+                    o.view_port,
+                    o.vnc_port,
+                    !o.use_installed && (o.view_port.is_some() || o.vnc_port.is_some()),
                 )?;
                 let undone = run_checked(
                     &batch(&["sh", "-s"]),
@@ -1475,9 +1569,19 @@ pub fn connect(o: &Options, interactive: bool, note: &mut dyn FnMut(Note)) -> Re
             return Err(e.context("setup did not finish"));
         }
     };
-    view_url.as_ref().inspect(|u| note(Note::Info(format!("Live view tunnel: {u}"))));
-    vnc_addr.as_ref().inspect(|v| note(Note::Info(format!("VNC tunnel: {v}"))));
-    Ok(Done { name: o.name.clone(), url, view_url, vnc_addr, hosts })
+    view_url
+        .as_ref()
+        .inspect(|u| note(Note::Info(format!("Live view tunnel: {u}"))));
+    vnc_addr
+        .as_ref()
+        .inspect(|v| note(Note::Info(format!("VNC tunnel: {v}"))));
+    Ok(Done {
+        name: o.name.clone(),
+        url,
+        view_url,
+        vnc_addr,
+        hosts,
+    })
 }
 
 #[cfg(test)]
@@ -2378,26 +2482,85 @@ mod tests {
 
     #[test]
     fn multi_port_forwards_parse_and_reuse_existing() {
-        let a = tunnel_args_forwards(&target(None), &[(18642, 8642), (17900, 7900), (15900, 5902)]);
+        let a = tunnel_args_forwards(
+            &target(None),
+            &[(18642, 8642), (17900, 7900), (15900, 5902)],
+        );
         let unit = tunnel_unit("oma", "oma", "/usr/bin/ssh", &a).unwrap();
         assert_eq!(tunnel_port(&unit), Some(18642));
-        assert_eq!(tunnel_forwards(&unit), vec![(18642, 8642), (17900, 7900), (15900, 5902)]);
-        let existing = vec![("oma".into(), vec![(18642, 8642), (17900, 7900), (15900, 5902)])];
         assert_eq!(
-            pick_forward_port("oma", 7900, FIRST_LOCAL_VIEW_PORT, &existing, &[18642], |_| false).unwrap(),
+            tunnel_forwards(&unit),
+            vec![(18642, 8642), (17900, 7900), (15900, 5902)]
+        );
+        let existing = vec![(
+            "oma".into(),
+            vec![(18642, 8642), (17900, 7900), (15900, 5902)],
+        )];
+        assert_eq!(
+            pick_forward_port(
+                "oma",
+                7900,
+                FIRST_LOCAL_VIEW_PORT,
+                &existing,
+                &[18642],
+                |_| false
+            )
+            .unwrap(),
             17900
         );
         assert_eq!(
-            pick_forward_port("oma", 5902, FIRST_LOCAL_VNC_PORT, &existing, &[18642, 17900], |_| false).unwrap(),
+            pick_forward_port(
+                "oma",
+                5902,
+                FIRST_LOCAL_VNC_PORT,
+                &existing,
+                &[18642, 17900],
+                |_| false
+            )
+            .unwrap(),
             15900
         );
         assert_eq!(
-            pick_forward_port("other", 7900, FIRST_LOCAL_VIEW_PORT, &existing, &[18643], |_| true).unwrap(),
+            pick_forward_port(
+                "other",
+                7900,
+                FIRST_LOCAL_VIEW_PORT,
+                &existing,
+                &[18643],
+                |_| true
+            )
+            .unwrap(),
             17901
         );
-        let opts = parse_args(&["oma", "--name", "oma", "--view-port", "7900", "--vnc-port", "5902"].map(String::from)).unwrap();
+        let opts = parse_args(
+            &[
+                "oma",
+                "--name",
+                "oma",
+                "--view-port",
+                "7900",
+                "--vnc-port",
+                "5902",
+            ]
+            .map(String::from),
+        )
+        .unwrap();
         assert_eq!((opts.view_port, opts.vnc_port), (Some(7900), Some(5902)));
-        assert!(parse_args(&["oma", "--name", "oma", "--view-port", "8642"].map(String::from)).is_err());
-        assert!(parse_args(&["oma", "--name", "oma", "--view-port", "7900", "--vnc-port", "7900"].map(String::from)).is_err());
+        assert!(
+            parse_args(&["oma", "--name", "oma", "--view-port", "8642"].map(String::from)).is_err()
+        );
+        assert!(parse_args(
+            &[
+                "oma",
+                "--name",
+                "oma",
+                "--view-port",
+                "7900",
+                "--vnc-port",
+                "7900"
+            ]
+            .map(String::from)
+        )
+        .is_err());
     }
 }

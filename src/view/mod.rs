@@ -404,7 +404,13 @@ fn connection(server: &Server, mut stream: TcpStream) -> Result<()> {
     }
     if matches!(head.method.as_str(), "GET" | "HEAD") && matches!(head.path.as_str(), "/" | "/view")
     {
-        return respond_with(&mut stream, 200, "text/html; charset=utf-8", PAGE, head_only);
+        return respond_with(
+            &mut stream,
+            200,
+            "text/html; charset=utf-8",
+            PAGE,
+            head_only,
+        );
     }
     let token = head
         .header("authorization")
@@ -630,8 +636,7 @@ fn watch(
             for _ in 0..8 {
                 match cap.poll() {
                     audio::AudioPoll::Chunk(pcm) => {
-                        let msg =
-                            protocol::encode_audio(audio::SAMPLE_RATE, audio::CHANNELS, &pcm);
+                        let msg = protocol::encode_audio(audio::SAMPLE_RATE, audio::CHANNELS, &pcm);
                         ws.send(Message::binary(msg))?;
                     }
                     audio::AudioPoll::Empty => break,
