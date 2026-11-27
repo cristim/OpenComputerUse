@@ -8,6 +8,7 @@
 //! worker thread, since on Linux an app dies with the thread that started
 //! it.
 
+pub mod audio;
 pub mod protocol;
 pub mod vnc;
 
@@ -158,11 +159,35 @@ type Job = Box<dyn FnOnce(&mut Client) + Send>;
 struct Server {
     service: Arc<Service>,
     token: String,
+    devices: std::sync::Mutex<(
+        crate::remote::devices::Devices,
+        Option<std::time::SystemTime>,
+    )>,
     /// Starts and ends sessions, on a thread that outlives requests.
     worker: std::sync::Mutex<mpsc::Sender<Job>>,
 }
 
 impl Server {
+    fn valid_token(&self, token: &str) -> bool {
+        if same(token, &self.token) {
+            return true;
+        }
+        if !token
+            .strip_prefix("ocu_")
+            .is_some_and(|h| !h.is_empty() && h.chars().all(|c| c.is_ascii_hexdigit()))
+        {
+            return false;
+        }
+        let mtime = std::fs::metadata(crate::remote::devices::path())
+            .and_then(|m| m.modified())
+            .ok();
+        let mut devices = self.devices.lock().unwrap();
+        if devices.1 != mtime || mtime.is_none() {
+            *devices = (crate::remote::devices::Devices::load(), mtime);
+        }
+        devices.0.authenticate(token).is_some()
+    }
+
     fn on_worker<R: Send + 'static>(
         &self,
         f: impl FnOnce(&mut Client) -> R + Send + 'static,
@@ -198,6 +223,7 @@ pub fn start(service: Arc<Service>, addr: SocketAddr, token: String) -> Result<(
     let server = Arc::new(Server {
         service,
         token,
+        devices: std::sync::Mutex::new((crate::remote::devices::Devices::default(), None)),
         worker: std::sync::Mutex::new(tx),
     });
     std::thread::Builder::new()
@@ -303,7 +329,13 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn respond(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8]) -> Result<()> {
+fn respond_with(
+    stream: &mut TcpStream,
+    status: u16,
+    content_type: &str,
+    body: &[u8],
+    head_only: bool,
+) -> Result<()> {
     let reason = match status {
         200 => "OK",
         201 => "Created",
@@ -317,7 +349,7 @@ fn respond(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8])
     let mut head = format!(
         "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\
          Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Authorization, Content-Type\r\n\
-         Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nConnection: close\r\n",
+         Access-Control-Allow-Methods: GET, HEAD, POST, DELETE, OPTIONS\r\nConnection: close\r\n",
         body.len()
     );
     if status == 401 {
@@ -333,9 +365,15 @@ fn respond(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8])
     }
     head.push_str("\r\n");
     stream.write_all(head.as_bytes())?;
-    stream.write_all(body)?;
+    if !head_only {
+        stream.write_all(body)?;
+    }
     stream.flush()?;
     Ok(())
+}
+
+fn respond(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8]) -> Result<()> {
+    respond_with(stream, status, content_type, body, false)
 }
 
 fn respond_json(stream: &mut TcpStream, status: u16, body: &Value) -> Result<()> {
@@ -351,21 +389,29 @@ fn connection(server: &Server, mut stream: TcpStream) -> Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(30)))?;
     stream.set_write_timeout(Some(Duration::from_secs(30)))?;
     let (head, mut rest) = read_head(&mut stream)?;
+    let head_only = head.method == "HEAD";
     if head.method == "OPTIONS" {
         return respond(&mut stream, 204, "text/plain", b"");
     }
-    if head.path == "/health" {
-        return respond_json(&mut stream, 200, &json!({ "ok": true }));
+    if matches!(head.method.as_str(), "GET" | "HEAD") && head.path == "/health" {
+        return respond_with(
+            &mut stream,
+            200,
+            "application/json",
+            &serde_json::to_vec(&json!({ "ok": true })).unwrap_or_default(),
+            head_only,
+        );
     }
-    if head.method == "GET" && matches!(head.path.as_str(), "/" | "/view") {
-        return respond(&mut stream, 200, "text/html; charset=utf-8", PAGE);
+    if matches!(head.method.as_str(), "GET" | "HEAD") && matches!(head.path.as_str(), "/" | "/view")
+    {
+        return respond_with(&mut stream, 200, "text/html; charset=utf-8", PAGE, head_only);
     }
     let token = head
         .header("authorization")
         .and_then(|v| v.strip_prefix("Bearer "))
         .map(str::trim)
         .or(head.query.get("token").map(String::as_str));
-    if !token.is_some_and(|t| same(t, &server.token)) {
+    if !token.is_some_and(|t| server.valid_token(t)) {
         return respond_json(
             &mut stream,
             401,
@@ -451,6 +497,9 @@ fn describe(server: &Server, info: SessionInfo) -> Value {
     }
     if let Some(addr) = vnc::addr_for(&info) {
         v["vnc_listen"] = json!(addr);
+    }
+    if audio::is_available() {
+        v["audio"] = json!(true);
     }
     v
 }
@@ -549,10 +598,18 @@ fn watch(
     }
     send_json(
         &mut ws,
-        json!({ "type": "hello", "session": info, "windows": windows, "window": window, "format": format.name() }),
+        json!({
+            "type": "hello",
+            "session": info,
+            "windows": windows,
+            "window": window,
+            "format": format.name(),
+            "audio": audio::is_available(),
+        }),
     )?;
 
     let mut keys = Keys::default();
+    let mut audio: Option<audio::AudioCapture> = None;
     let mut last: Option<Frame> = None;
     let mut seen: Option<u64> = None;
     let mut shown = windows;
@@ -566,10 +623,53 @@ fn watch(
         Duration::from_millis(100)
     };
     let result = loop {
-        // Input first: a person's click should not wait behind a picture.
+        // Drain ready audio chunks first so continuous mouse/key input or
+        // the video frame interval never starves audio playback.
+        if let Some(cap) = &audio {
+            let mut stopped = false;
+            for _ in 0..8 {
+                match cap.poll() {
+                    audio::AudioPoll::Chunk(pcm) => {
+                        let msg =
+                            protocol::encode_audio(audio::SAMPLE_RATE, audio::CHANNELS, &pcm);
+                        ws.send(Message::binary(msg))?;
+                    }
+                    audio::AudioPoll::Empty => break,
+                    audio::AudioPoll::Stopped => {
+                        stopped = true;
+                        break;
+                    }
+                }
+            }
+            if stopped {
+                audio = None;
+                send_json(
+                    &mut ws,
+                    json!({ "type": "error", "message": "audio capture stopped (is PulseAudio/PipeWire running?)" }),
+                )?;
+            }
+        }
+        // Input next: a person's click should not wait behind a picture.
         match ws.read() {
             Ok(Message::Text(text)) => {
                 let reply = match serde_json::from_str::<ClientMessage>(text.as_str()) {
+                    Ok(ClientMessage::Audio { enabled: true }) => {
+                        if audio.is_none() {
+                            match audio::AudioCapture::start() {
+                                Ok(c) => {
+                                    audio = Some(c);
+                                    Ok(())
+                                }
+                                Err(e) => Err(anyhow!("audio: {e:#}")),
+                            }
+                        } else {
+                            Ok(())
+                        }
+                    }
+                    Ok(ClientMessage::Audio { enabled: false }) => {
+                        audio = None;
+                        Ok(())
+                    }
                     Ok(msg) => handle(&*viewer, &mut window, &mut keys, &mut last, msg),
                     Err(e) => Err(anyhow!("bad message: {e}")),
                 };
@@ -693,6 +793,7 @@ fn handle(
             *last = None;
             Ok(())
         }
+        ClientMessage::Audio { .. } => Ok(()),
     }
 }
 
@@ -771,6 +872,7 @@ mod tests {
         let server = Server {
             service,
             token: "0123456789abcdef".into(),
+            devices: std::sync::Mutex::new((crate::remote::devices::Devices::default(), None)),
             worker: std::sync::Mutex::new(tx),
         };
         let call = |req: &str| -> String {
@@ -791,6 +893,11 @@ mod tests {
         assert!(root.contains("frame-ancestors 'none'"));
         assert!(root.contains("Referrer-Policy: no-referrer\r\n"));
         assert!(root.contains("<title>OpenComputerUse Live View</title>"));
+
+        let head_root = call("HEAD / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(head_root.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(head_root.contains(&format!("Content-Length: {}\r\n", PAGE.len())));
+        assert!(!head_root.contains("<title>OpenComputerUse Live View</title>"));
 
         let unauth = call("GET /sessions HTTP/1.1\r\nHost: localhost\r\n\r\n");
         assert!(unauth.starts_with("HTTP/1.1 401 Unauthorized\r\n"));

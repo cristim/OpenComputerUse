@@ -46,6 +46,7 @@
     <span id="title" class="status">No session</span>
     <div class="spacer"></div>
     <button id="fitBtn" type="button" title="Resize virtual display to fit browser" hidden>Fit display</button>
+    <button id="audioBtn" type="button" title="Toggle live audio" hidden>Unmute</button>
     <button id="refreshBtn" type="button" title="Refresh frame">Refresh</button>
     <button id="tokenBtn" type="button" title="Change view token">Token</button>
     <button id="controlBtn" type="button">Take control</button>
@@ -68,9 +69,10 @@
 <script>
 (() => {
   const HEADER_BYTES = 20;
+  const AUDIO_HEADER_BYTES = 8;
   const $ = (id) => document.getElementById(id);
-  const [dot, sessionsEl, windowsEl, titleEl, fitBtn, refreshBtn, tokenBtn, controlBtn, stage, canvas, emptyEl, authModal, authForm, tokenInput] =
-    ["dot", "sessions", "windows", "title", "fitBtn", "refreshBtn", "tokenBtn", "controlBtn", "stage", "canvas", "empty", "authModal", "authForm", "tokenInput"].map($);
+  const [dot, sessionsEl, windowsEl, titleEl, fitBtn, audioBtn, refreshBtn, tokenBtn, controlBtn, stage, canvas, emptyEl, authModal, authForm, tokenInput] =
+    ["dot", "sessions", "windows", "title", "fitBtn", "audioBtn", "refreshBtn", "tokenBtn", "controlBtn", "stage", "canvas", "empty", "authModal", "authForm", "tokenInput"].map($);
   const ctx = canvas.getContext("2d");
 
   const url = new URL(location.href);
@@ -94,6 +96,9 @@
   let currentWindow = null;
   let decoding = Promise.resolve();
   let viewGen = 0;
+  let audioOn = false;
+  let audioCtx = null;
+  let nextAudioTime = 0;
 
   function setStatus(state, text) {
     dot.className = "dot " + state;
@@ -104,9 +109,38 @@
     controlBtn.className = control ? "primary" : "";
     canvas.className = control ? "control" : "";
   }
+  function updateAudioUi() {
+    audioBtn.textContent = audioOn ? "Mute" : "Unmute";
+    audioBtn.className = audioOn ? "primary" : "";
+  }
+  function stopAudio(notifyServer) {
+    const wasOn = audioOn;
+    audioOn = false;
+    nextAudioTime = 0;
+    updateAudioUi();
+    if (wasOn && notifyServer) send({ type: "audio", enabled: false });
+    if (audioCtx && audioCtx.state === "running") audioCtx.suspend().catch(() => {});
+  }
   updateControlUi();
+  updateAudioUi();
 
   controlBtn.addEventListener("click", () => { control = !control; updateControlUi(); if (control) canvas.focus(); });
+  audioBtn.addEventListener("click", async () => {
+    if (audioOn) {
+      stopAudio(true);
+      return;
+    }
+    try {
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      if (!Ctx) return;
+      if (!audioCtx) audioCtx = new Ctx({ sampleRate: 48000 });
+      if (audioCtx.state === "suspended") await audioCtx.resume();
+      audioOn = true;
+      nextAudioTime = 0;
+      updateAudioUi();
+      send({ type: "audio", enabled: true });
+    } catch {}
+  });
   tokenBtn.addEventListener("click", () => { tokenInput.value = token; authModal.hidden = false; tokenInput.focus(); });
   authForm.addEventListener("submit", (e) => {
     e.preventDefault();
@@ -174,11 +208,42 @@
     };
   }
 
+  function playAudioFrame(buf) {
+    if (!audioOn || !audioCtx || buf.byteLength <= AUDIO_HEADER_BYTES) return;
+    const v = new DataView(buf);
+    if (v.getUint8(0) !== 2) return;
+    const channels = v.getUint8(1);
+    const rate = v.getUint32(4, true);
+    if ((channels !== 1 && channels !== 2) || rate < 8000 || rate > 192000) return;
+    const bytesPerFrame = channels * 2;
+    const frames = Math.floor((buf.byteLength - AUDIO_HEADER_BYTES) / bytesPerFrame);
+    if (frames <= 0) return;
+    try {
+      const audioBuf = audioCtx.createBuffer(channels, frames, rate);
+      for (let ch = 0; ch < channels; ch++) {
+        const out = audioBuf.getChannelData(ch);
+        let offset = AUDIO_HEADER_BYTES + ch * 2;
+        for (let i = 0; i < frames; i++, offset += bytesPerFrame) {
+          out[i] = v.getInt16(offset, true) / 32768.0;
+        }
+      }
+      const now = audioCtx.currentTime;
+      if (nextAudioTime < now || nextAudioTime > now + 0.25) nextAudioTime = now + 0.02;
+      const src = audioCtx.createBufferSource();
+      src.buffer = audioBuf;
+      src.connect(audioCtx.destination);
+      src.start(nextAudioTime);
+      nextAudioTime += audioBuf.duration;
+    } catch {}
+  }
+
   function connectSession(sessionId) {
+    stopAudio(true);
     if (ws) { ws.onclose = null; ws.close(); ws = null; }
     viewGen += 1;
     currentSession = sessionId;
     if (!sessionId) {
+      audioBtn.hidden = true;
       canvas.hidden = true; emptyEl.hidden = false; emptyEl.textContent = "No active sessions.";
       setStatus("", "No session"); return;
     }
@@ -189,7 +254,7 @@
     ws = socket;
     socket.onopen = () => { setStatus("open", sessionId); emptyEl.hidden = true; canvas.hidden = false; };
     socket.onerror = () => setStatus("error", "Connection error");
-    socket.onclose = () => { if (ws === socket) { ws = null; setStatus("closed", "Disconnected"); } };
+    socket.onclose = () => { if (ws === socket) { ws = null; stopAudio(false); setStatus("closed", "Disconnected"); } };
     socket.onmessage = (ev) => {
       if (typeof ev.data === "string") {
         let msg;
@@ -197,17 +262,27 @@
         if (msg.type === "hello") {
           currentBackend = (msg.session && msg.session.backend) || "";
           fitBtn.hidden = currentBackend !== "linux-wayland";
+          audioBtn.hidden = !msg.audio;
+          if (!msg.audio) stopAudio(false);
           setStatus("open", (msg.session && msg.session.app) ? msg.session.app + " (" + msg.session.id + ")" : sessionId);
           updateWindowsUi(msg.windows, msg.window);
         } else if (msg.type === "windows") {
           updateWindowsUi(msg.windows, msg.window);
         } else if (msg.type === "error" && msg.message) {
+          if (msg.message.startsWith("audio")) stopAudio(false);
           titleEl.textContent = "Error: " + msg.message;
         } else if (msg.type === "ended") {
+          stopAudio(false);
+          audioBtn.hidden = true;
           currentSession = ""; canvas.hidden = true; emptyEl.hidden = false;
           emptyEl.textContent = "Session ended."; setStatus("closed", "Session ended");
           pollSessions();
         }
+        return;
+      }
+      if (!(ev.data instanceof ArrayBuffer) || ev.data.byteLength < AUDIO_HEADER_BYTES) return;
+      if (new DataView(ev.data).getUint8(0) === 2) {
+        playAudioFrame(ev.data);
         return;
       }
       const frame = parseHeader(ev.data);
@@ -238,7 +313,7 @@
       const data = await res.json();
       const list = Array.isArray(data.sessions) ? data.sessions : [];
       if (list.length === 0) {
-        sessionsEl.hidden = true; windowsEl.hidden = true; fitBtn.hidden = true;
+        sessionsEl.hidden = true; windowsEl.hidden = true; fitBtn.hidden = true; audioBtn.hidden = true;
         if (currentSession) connectSession("");
         else { emptyEl.hidden = false; emptyEl.textContent = "No active sessions."; }
         return;

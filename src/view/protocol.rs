@@ -13,6 +13,8 @@ use ocu_core::{Frame, MouseButton, ViewInput};
 
 /// Size of a binary frame's header.
 pub const HEADER: usize = 20;
+/// Size of a binary audio message's header.
+pub const AUDIO_HEADER: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
@@ -145,6 +147,20 @@ pub fn encode(frame: &Frame, region: Region, format: Format, quality: u8) -> Res
     Ok(out)
 }
 
+/// A binary audio message: 8-byte header (kind = 2, channels, 0u16, sample rate u32 LE),
+/// followed by interleaved `s16le` PCM samples aligned to `channels * 2` bytes.
+pub fn encode_audio(rate: u32, channels: u8, pcm_s16le: &[u8]) -> Vec<u8> {
+    let frame_bytes = (channels.max(1) as usize) * 2;
+    let aligned_len = (pcm_s16le.len() / frame_bytes) * frame_bytes;
+    let mut out = Vec::with_capacity(AUDIO_HEADER + aligned_len);
+    out.push(2);
+    out.push(channels);
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&rate.to_le_bytes());
+    out.extend_from_slice(&pcm_s16le[..aligned_len]);
+    out
+}
+
 /// A message from the browser.
 #[derive(Debug, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -180,6 +196,9 @@ pub enum ClientMessage {
     },
     Window {
         id: u64,
+    },
+    Audio {
+        enabled: bool,
     },
     Refresh,
 }
@@ -401,6 +420,15 @@ mod tests {
         assert!(pointer_input(PointerAction::Down, 0.0, 0.0, 4).is_err());
         let m: ClientMessage = serde_json::from_str(r#"{"type":"refresh"}"#).unwrap();
         assert_eq!(m, ClientMessage::Refresh);
+        let a: ClientMessage =
+            serde_json::from_str(r#"{"type":"audio","enabled":true}"#).unwrap();
+        assert_eq!(a, ClientMessage::Audio { enabled: true });
+        let enc = encode_audio(48_000, 2, &[1, 2, 3, 4, 5]);
+        assert_eq!(enc.len(), AUDIO_HEADER + 4);
+        assert_eq!(enc[0], 2);
+        assert_eq!(enc[1], 2);
+        assert_eq!(u32::from_le_bytes(enc[4..8].try_into().unwrap()), 48_000);
+        assert_eq!(&enc[8..], &[1, 2, 3, 4]);
         assert!(serde_json::from_str::<ClientMessage>(r#"{"type":"nope"}"#).is_err());
     }
 
