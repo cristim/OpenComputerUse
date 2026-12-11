@@ -28,6 +28,8 @@ document.body.onmousedown = e => { if (e.target.id != 'i') t('click:' + e.button
 i.oninput = () => t('v:' + i.value);
 onscroll = () => t('scroll:' + Math.round(scrollY));
 onkeydown = e => { if (e.key == 'F2') t('key:F2') };
+oncontextmenu = e => e.preventDefault();
+t('ready');
 </script></body></html>"""
 
 p = subprocess.Popen([exe, "mcp", "--view-listen", f"127.0.0.1:{PORT}", "--view-token", TOKEN],
@@ -103,11 +105,12 @@ png = base64.b64decode(images[0]["data"])
 assert png[:4] == b"\x89PNG"
 open("/tmp/wayland-1.png", "wb").write(png)
 
+# A click sent before the handlers exist is lost.
+expect("page loaded", lambda: title(s) == "ready", wait=20)
 tool("click", session_id=s, x=600, y=400, screenshot=False)
 expect("a click reaches the page", lambda: title(s).startswith("click:0") and title(s))
 tool("click", session_id=s, x=600, y=400, button="right", screenshot=False)
 expect("a right click", lambda: title(s).startswith("click:2") and title(s))
-tool("press_key", session_id=s, keys="escape", screenshot=False)
 
 tool("click", session_id=s, x=300, y=260, screenshot=False)
 tool("type_text", session_id=s, text="Hi there, ünïcødé €5 ✓", screenshot=False)
