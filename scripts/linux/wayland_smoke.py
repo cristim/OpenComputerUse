@@ -29,7 +29,7 @@ i.oninput = () => t('v:' + i.value);
 onscroll = () => t('scroll:' + Math.round(scrollY));
 onkeydown = e => { if (e.key == 'F2') t('key:F2') };
 oncontextmenu = e => e.preventDefault();
-t('ready');
+onload = () => requestAnimationFrame(() => requestAnimationFrame(() => t('ready')));
 </script></body></html>"""
 
 p = subprocess.Popen([exe, "mcp", "--view-listen", f"127.0.0.1:{PORT}", "--view-token", TOKEN],
@@ -105,7 +105,7 @@ png = base64.b64decode(images[0]["data"])
 assert png[:4] == b"\x89PNG"
 open("/tmp/wayland-1.png", "wb").write(png)
 
-# A click sent before the handlers exist is lost.
+# A click sent before the handlers exist or before the first presented frame is lost.
 expect("page loaded", lambda: title(s) == "ready", wait=20)
 tool("click", session_id=s, x=600, y=400, screenshot=False)
 expect("a click reaches the page", lambda: title(s).startswith("click:0") and title(s))
