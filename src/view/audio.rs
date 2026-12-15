@@ -143,8 +143,9 @@ mod tests {
         std::env::set_var("OCU_PAREC", &script);
         assert!(is_available());
         let cap = AudioCapture::start().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let (mut got_chunk, mut got_stopped) = (false, false);
-        for _ in 0..50 {
+        while std::time::Instant::now() < deadline {
             match cap.poll() {
                 AudioPoll::Chunk(c) => {
                     assert_eq!(c.len(), CHUNK_BYTES);
@@ -160,6 +161,7 @@ mod tests {
         std::env::remove_var("OCU_PAREC");
         drop(cap);
         let _ = std::fs::remove_dir_all(&dir);
-        assert!(got_chunk && got_stopped);
+        assert!(got_chunk, "never received an audio chunk before timeout");
+        assert!(got_stopped, "capture never reported Stopped before timeout");
     }
 }
